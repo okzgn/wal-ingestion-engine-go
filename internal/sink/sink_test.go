@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -98,6 +99,35 @@ func TestHTTP_RedirectIsNotFollowed(t *testing.T) {
 	}
 }
 
+func TestHTTP_ReusesAConnectionAfterADrainedResponse(t *testing.T) {
+	var mu sync.Mutex
+	newConns := 0
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("x", 8<<10)))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	h := NewHTTP(HTTPConfig{URL: srv.URL, Timeout: time.Second})
+	for i := 0; i < 2; i++ {
+		if err := h.Deliver(context.Background(), "k", []byte(`{"a":1}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if newConns != 1 {
+		t.Fatalf("8 KiB response opened %d connections, want reuse (1)", newConns)
+	}
+}
+
 func TestHTTP_SendsBodyHeadersAndIdempotencyKey(t *testing.T) {
 	var got http.Header
 	var gotBody string
@@ -179,6 +209,47 @@ func TestParsePointer(t *testing.T) {
 		if _, err := ParsePointer(in); err == nil {
 			t.Errorf("ParsePointer(%q) should fail", in)
 		}
+	}
+}
+
+func TestMessageKey_LastDuplicateWins(t *testing.T) {
+	ptr := func(p string) []string { tokens, _ := ParsePointer(p); return tokens }
+	cases := map[string]struct {
+		doc  string
+		want string
+		ok   bool
+	}{
+		"duplicate scalar":     {`{"id":"first","id":"last"}`, "last", true},
+		"duplicate non-scalar": {`{"id":"first","id":{"x":1}}`, "", false},
+		"duplicate null":       {`{"id":"first","id":null}`, "", false},
+		"nested duplicate":     {`{"a":{"id":"1","id":"2"}}`, "2", true},
+	}
+	for name, tc := range cases {
+		got, ok := MessageKey([]byte(tc.doc), ptr("/id"))
+		if name == "nested duplicate" {
+			got, ok = MessageKey([]byte(tc.doc), ptr("/a/id"))
+		}
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: got %q, %v; want %q, %v", name, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestHTTP_ProbeUsesNoPayloadOrIdempotency(t *testing.T) {
+	var method string
+	var idem, delivery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method = r.Method
+		idem = r.Header.Get("Idempotency-Key")
+		delivery = r.Header.Get(DeliveryIDHeader)
+	}))
+	defer srv.Close()
+	h := NewHTTP(HTTPConfig{URL: srv.URL + "/events", ProbeURL: srv.URL + "/health", Timeout: time.Second})
+	if err := h.Probe(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodGet || idem != "" || delivery != "" {
+		t.Fatalf("probe method=%s idem=%q delivery=%q", method, idem, delivery)
 	}
 }
 

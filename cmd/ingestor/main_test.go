@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,9 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/config"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/pipeline"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/server"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/config"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/pipeline"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/server"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
 
 // client keeps its connections alive. The default client keeps two per host:
@@ -35,16 +38,16 @@ func lookup(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 }
 
-func TestHealthURL(t *testing.T) {
-	for in, want := range map[string]string{
-		"127.0.0.1:9090": "http://127.0.0.1:9090/healthz",
-		":9090":          "http://127.0.0.1:9090/healthz",
-		"0.0.0.0:9090":   "http://127.0.0.1:9090/healthz",
-		"[::]:9090":      "http://127.0.0.1:9090/healthz",
-		"10.0.0.5:81":    "http://10.0.0.5:81/healthz",
+func TestProbeHosts(t *testing.T) {
+	for in, want := range map[string][]string{
+		"127.0.0.1": {"127.0.0.1"},
+		"":          {"127.0.0.1", "::1"},
+		"0.0.0.0":   {"127.0.0.1"},
+		"::":        {"::1"},
+		"10.0.0.5":  {"10.0.0.5"},
 	} {
-		if got := healthURL(in); got != want {
-			t.Errorf("healthURL(%q) = %q, want %q", in, got, want)
+		if got := probeHosts(in); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("probeHosts(%q) = %v, want %v", in, got, want)
 		}
 	}
 }
@@ -81,7 +84,7 @@ func TestMessageLimitNeverExceedsTheReaders(t *testing.T) {
 		t.Fatalf("MAX_MESSAGE_SIZE may reach %d but the reader delivers lines up to %d",
 			config.MaxMessageSizeLimit, pipeline.DefaultMaxLineSize)
 	}
-	c, err := config.Load(nil, lookup(map[string]string{"MAX_MESSAGE_SIZE": "16MiB", "MAX_BATCH_BYTES": "16MiB"}))
+	c, err := config.Load(nil, lookup(map[string]string{"MAX_MESSAGE_SIZE": "16MiB", "MAX_BATCH_BYTES": "16777217"}))
 	if err != nil || c.MaxMessageSize != config.MaxMessageSizeLimit {
 		t.Fatalf("the limit itself must be accepted: %v", err)
 	}
@@ -279,4 +282,72 @@ func freeAddrs(t *testing.T) (string, string) {
 	}
 	defer b.Close()
 	return a.Addr().String(), b.Addr().String()
+}
+
+type blockingSyncFile struct {
+	*os.File
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (f *blockingSyncFile) Sync() error {
+	f.once.Do(func() { close(f.started) })
+	<-f.release
+	return f.File.Sync()
+}
+
+func TestStopStartedKeepsTheLockUntilTheWriterStops(t *testing.T) {
+	root := t.TempDir()
+	sp, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := &blockingSyncFile{started: make(chan struct{}), release: make(chan struct{})}
+	w, err := wal.New(wal.Config{
+		Dir: sp.Dirs.Ingestions, Handoff: sp,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Open: func(path string) (wal.File, error) {
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			blocked.File = f
+			return blocked, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked.File == nil {
+		t.Fatal("open callback was not used")
+	}
+	if _, err := w.Submit(context.Background(), []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer never reached Sync")
+	}
+	if err := stopWALAndSpool(w, sp, 50*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+		t.Fatal("a blocked Sync must make the shutdown time out")
+	}
+	if _, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil))); !errors.Is(err, spool.ErrLocked) {
+		t.Fatalf("the spool lock was released while the writer was blocked: %v", err)
+	}
+	close(blocked.release)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		second, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err == nil {
+			_ = second.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the finalizer never released the spool: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	<-w.Done()
 }

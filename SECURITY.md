@@ -2,8 +2,13 @@
 
 ## Supported versions
 
-Only the latest release receives security fixes. Upgrade before reporting a problem that an
-earlier version shows.
+| Version | Security fixes |
+| :--- | :--- |
+| 3.x | Yes, in the latest 3.x release. |
+| 2.x and earlier | No. Upgrade first (README, "Upgrading from v2"); the data directory is read as it is. |
+
+Only the latest release receives fixes. Upgrade before reporting a problem that an earlier version
+shows, and include the output of `ingestor version`.
 
 ## Reporting a vulnerability
 
@@ -31,3 +36,7 @@ Out of scope, by design (see the README):
 
 CI runs `govulncheck` against the pinned minimum Go toolchain and the dependencies on every push,
 the CI actions are pinned to commits, and Dependabot proposes updates for all three weekly.
+
+Releases are built by `.github/workflows/release.yml` from the tagged commit, only after the whole CI
+passes on it. The archives come with a `SHA256SUMS` file; the image on `ghcr.io` carries an SBOM and
+a provenance attestation (`docker buildx imagetools inspect <image> --format '{{json .Provenance}}'`).

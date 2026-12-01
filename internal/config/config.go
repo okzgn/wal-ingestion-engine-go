@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/signature"
 )
 
 // MaxMessageSizeLimit is the ceiling of MAX_MESSAGE_SIZE. It equals the longest
@@ -25,10 +27,18 @@ import (
 // a later run started with a lower limit.
 const MaxMessageSizeLimit = 16 << 20
 
+// MaxBatchBytesLimit is the ceiling of MAX_BATCH_BYTES. The writer allocates one
+// batch buffer, so this bounds the memory a single group commit can reserve.
+const MaxBatchBytesLimit = 64 << 20
+
 // MaxSinkConcurrency caps SINK_CONCURRENCY. Every message in delivery is held
 // in memory, and WORKERS x SINK_CONCURRENCY requests hit the destination at
 // once: past this point a faster destination helps, more concurrency does not.
 const MaxSinkConcurrency = 64
+
+// DefaultAdminAddr is the shared default of the server and the healthcheck
+// subcommand.
+const DefaultAdminAddr = "127.0.0.1:9090"
 
 // Config holds every tunable of the engine.
 type Config struct {
@@ -52,6 +62,7 @@ type Config struct {
 	SinkConcurrency       int
 	CheckpointInterval    int
 	SinkURL               string
+	SinkProbeURL          string
 	SinkTimeout           time.Duration
 	SinkMaxAttempts       int
 	SinkBackoffBase       time.Duration
@@ -102,7 +113,7 @@ func settings(c *Config) []setting {
 		{"MAX_FILE_SIZE", "max-file-size", "1MiB", "rotate the WAL file at this size", size(&c.MaxFileSize)},
 		{"ROTATION_INTERVAL", "rotation-interval", "10s", "rotate a non-empty WAL file after this long", dur(&c.RotationInterval)},
 		{"MAX_BATCH_SIZE", "max-batch-size", "256", "max messages per group commit", num(&c.MaxBatchSize)},
-		{"MAX_BATCH_BYTES", "max-batch-bytes", "1MiB", "max bytes per group commit", size(&c.MaxBatchBytes)},
+		{"MAX_BATCH_BYTES", "max-batch-bytes", "1048577", "max bytes per group commit, including the LF of every record (at least MAX_MESSAGE_SIZE+1)", size(&c.MaxBatchBytes)},
 		{"COMMIT_LINGER", "commit-linger", "0s", "extra wait to gather a bigger batch (0 = commit immediately)", dur(&c.CommitLinger)},
 		{"QUEUE_SIZE", "queue-size", "4096", "capacity of the writer queue", num(&c.QueueSize)},
 		{"MAX_INFLIGHT_BYTES", "max-inflight-bytes", "64MiB", "503 above this many bytes waiting for the disk", size(&c.MaxInflightBytes)},
@@ -114,6 +125,7 @@ func settings(c *Config) []setting {
 		{"SINK_CONCURRENCY", "sink-concurrency", "8", "messages of one file in delivery at the same time (WORKERS=1 with 1 here = in-order delivery)", num(&c.SinkConcurrency)},
 		{"CHECKPOINT_INTERVAL", "checkpoint-interval", "50", "lines between checkpoint saves", num(&c.CheckpointInterval)},
 		{"SINK_URL", "sink-url", "", "forward every message to this URL (empty = discard)", str(&c.SinkURL)},
+		{"SINK_PROBE_URL", "sink-probe-url", "", "same-origin GET used as destination evidence before giving up on a message (empty = no probe)", str(&c.SinkProbeURL)},
 		{"SINK_TIMEOUT", "sink-timeout", "10s", "timeout of one delivery request", dur(&c.SinkTimeout)},
 		{"SINK_MAX_ATTEMPTS", "sink-max-attempts", "5", "attempts per message before the file is postponed", num(&c.SinkMaxAttempts)},
 		{"SINK_BACKOFF_BASE", "sink-backoff-base", "200ms", "first per-message retry delay", dur(&c.SinkBackoffBase)},
@@ -143,7 +155,7 @@ func settings(c *Config) []setting {
 		{"MAX_CONNECTIONS", "max-connections", "10000", "max concurrent HTTP connections", num(&c.MaxConnections)},
 		{"SHUTDOWN_TIMEOUT", "shutdown-timeout", "15s", "grace period for in-flight work at shutdown", dur(&c.ShutdownTimeout)},
 
-		{"ADMIN_ADDR", "admin-addr", "127.0.0.1:9090", "health/metrics listener (empty = disabled)", str(&c.AdminAddr)},
+		{"ADMIN_ADDR", "admin-addr", DefaultAdminAddr, "health/metrics listener (empty = disabled)", str(&c.AdminAddr)},
 		{"ADMIN_PPROF", "admin-pprof", "false", "expose /debug/pprof on the admin listener", boolean(&c.AdminPprof)},
 		{"LOG_LEVEL", "log-level", "info", "debug, info, warn or error", str(&c.LogLevel)},
 		{"LOG_FORMAT", "log-format", "text", "text or json", str(&c.LogFormat)},
@@ -246,6 +258,13 @@ func (c *Config) Validate() error {
 	if c.MaxMessageSize > MaxMessageSizeLimit {
 		bad("MAX_MESSAGE_SIZE must not exceed 16MiB: a larger message would be acknowledged and then be too long to deliver")
 	}
+	maxMsg := c.MaxMessageSize
+	if maxMsg < 0 {
+		maxMsg = 0
+	}
+	if maxMsg > MaxMessageSizeLimit {
+		maxMsg = MaxMessageSizeLimit
+	}
 	if c.MaxFileSize < 1 {
 		bad("MAX_FILE_SIZE must be positive")
 	}
@@ -255,8 +274,15 @@ func (c *Config) Validate() error {
 	if c.MaxBatchSize < 1 {
 		bad("MAX_BATCH_SIZE must be at least 1")
 	}
-	if c.MaxBatchBytes < c.MaxMessageSize {
-		bad("MAX_BATCH_BYTES (%d) must be at least MAX_MESSAGE_SIZE (%d)", c.MaxBatchBytes, c.MaxMessageSize)
+	minBatch := maxMsg + 1
+	if c.MaxBatchBytes < minBatch {
+		bad("MAX_BATCH_BYTES (%d) must be at least MAX_MESSAGE_SIZE+1 (%d)", c.MaxBatchBytes, minBatch)
+	}
+	if c.MaxBatchBytes > MaxBatchBytesLimit {
+		bad("MAX_BATCH_BYTES must not exceed %d bytes", MaxBatchBytesLimit)
+	}
+	if c.MaxBatchBytes > int64(maxInt()) {
+		bad("MAX_BATCH_BYTES does not fit in an int on this platform")
 	}
 	if c.CommitLinger < 0 {
 		bad("COMMIT_LINGER must not be negative")
@@ -270,14 +296,20 @@ func (c *Config) Validate() error {
 	if c.MaxBacklogBytes < 0 {
 		bad("MAX_BACKLOG_BYTES must not be negative (0 disables the limit)")
 	}
-	if c.MaxBodyMemory != 0 && c.MaxBodyMemory < c.MaxMessageSize {
-		bad("MAX_BODY_MEMORY must be at least MAX_MESSAGE_SIZE, or the largest message could never be accepted (0 disables the limit)")
+	if c.MaxFailedBytes < 0 {
+		bad("MAX_FAILED_BYTES must not be negative (0 disables the limit)")
+	}
+	if c.MaxBodyMemory != 0 && c.MaxBodyMemory < 2*maxMsg+1 {
+		bad("MAX_BODY_MEMORY must be at least 2*MAX_MESSAGE_SIZE+1 (%d), or the largest message could never be accepted (0 disables the limit)", 2*maxMsg+1)
 	}
 	if c.Workers < 1 {
 		bad("WORKERS must be at least 1")
 	}
 	if c.SinkConcurrency < 1 || c.SinkConcurrency > MaxSinkConcurrency {
 		bad("SINK_CONCURRENCY must be between 1 and %d", MaxSinkConcurrency)
+	}
+	if int64(c.Workers) > int64(maxInt())/int64(max(c.SinkConcurrency, 1)) {
+		bad("WORKERS x SINK_CONCURRENCY does not fit in an int on this platform")
 	}
 	if c.CheckpointInterval < 1 {
 		bad("CHECKPOINT_INTERVAL must be at least 1")
@@ -290,6 +322,30 @@ func (c *Config) Validate() error {
 		case u.User != nil:
 			bad("SINK_URL must not carry credentials (they would show up in logs); use SINK_AUTHORIZATION")
 		}
+	}
+	if c.SinkProbeURL != "" {
+		if c.SinkURL == "" {
+			bad("SINK_PROBE_URL requires SINK_URL")
+		}
+		p, err := url.Parse(c.SinkProbeURL)
+		switch {
+		case err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "":
+			bad("SINK_PROBE_URL must be an http(s) URL")
+		case p.User != nil:
+			bad("SINK_PROBE_URL must not carry credentials")
+		case p.Fragment != "":
+			bad("SINK_PROBE_URL must not carry a fragment")
+		case !sameOrigin(c.SinkURL, c.SinkProbeURL):
+			bad("SINK_PROBE_URL must use the same scheme, host and effective port as SINK_URL")
+		}
+	}
+	if c.SinkAuthorization != "" {
+		if err := validHeaderValue(c.SinkAuthorization); err != nil {
+			bad("SINK_AUTHORIZATION contains an invalid HTTP header value")
+		}
+	}
+	if err := validateHeaderMap(c.SinkHeaders); err != nil {
+		bad("SINK_HEADERS: %v", err)
 	}
 	if p := c.SinkKeyJSONPointer; p != "" {
 		ok := strings.HasPrefix(p, "/")
@@ -325,16 +381,16 @@ func (c *Config) Validate() error {
 	if c.MaxLineAttempts < 0 {
 		bad("MAX_LINE_ATTEMPTS must not be negative (0 never gives up on a message)")
 	}
-	switch scheme := strings.ToLower(c.WebhookSignatureScheme); scheme {
-	case "generic", "slack":
-	case "github", "stripe":
+	switch signature.Normalize(c.WebhookSignatureScheme) {
+	case signature.Generic, signature.Slack:
+	case signature.GitHub, signature.Stripe:
 		if c.WebhookTimestampHeader != "" {
-			bad("WEBHOOK_TIMESTAMP_HEADER does not apply to the %s scheme", scheme)
+			bad("WEBHOOK_TIMESTAMP_HEADER does not apply to the %s scheme", signature.Normalize(c.WebhookSignatureScheme))
 		}
 	default:
 		bad("WEBHOOK_SIGNATURE_SCHEME must be generic, github, stripe or slack, got %q", c.WebhookSignatureScheme)
 	}
-	if c.WebhookSignatureScheme != "" && !strings.EqualFold(c.WebhookSignatureScheme, "generic") && c.WebhookSecret == "" {
+	if c.WebhookSignatureScheme != "" && signature.Normalize(c.WebhookSignatureScheme) != signature.Generic && c.WebhookSecret == "" {
 		bad("WEBHOOK_SIGNATURE_SCHEME requires WEBHOOK_SECRET")
 	}
 	if c.WebhookTimestampHeader != "" && c.WebhookSecret == "" {
@@ -480,11 +536,13 @@ func splitList(v string) []string {
 }
 
 // ParseHeaders parses "Name: value, Name2: value2". Headers are separated by
-// commas or newlines, so a value cannot contain a comma. Idempotency-Key and
-// X-Delivery-Id are reserved: the engine sets them on every delivery.
+// commas or newlines, so a value cannot contain a comma. Host, Idempotency-Key
+// and X-Delivery-Id are reserved: the engine sets them on every delivery.
 func ParseHeaders(s string) (http.Header, error) {
 	h := http.Header{}
+	position := 0
 	for _, item := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '\n' }) {
+		position++
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
@@ -492,9 +550,12 @@ func ParseHeaders(s string) (http.Header, error) {
 		name, value, ok := strings.Cut(item, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if !ok || !validHeaderName(name) {
-			return nil, fmt.Errorf("header %q is not of the form \"Name: value\"", item)
+			return nil, fmt.Errorf("header at position %d is not of the form \"Name: value\" with a valid name", position)
 		}
-		for _, reserved := range []string{"Idempotency-Key", "X-Delivery-Id"} {
+		if err := validHeaderValue(value); err != nil {
+			return nil, fmt.Errorf("header %q at position %d has an invalid value", name, position)
+		}
+		for _, reserved := range []string{"Host", "Idempotency-Key", "X-Delivery-Id"} {
 			if strings.EqualFold(name, reserved) {
 				return nil, fmt.Errorf("header %s is set by the engine and cannot be overridden", reserved)
 			}
@@ -519,6 +580,66 @@ func validHeaderName(s string) bool {
 	}
 	return true
 }
+
+// validHeaderValue follows net/http's transport rule: no control characters
+// other than horizontal tab, and no DEL.
+func validHeaderValue(s string) error {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == 0x7f || (b < 0x20 && b != '\t') {
+			return errors.New("control character in header value")
+		}
+	}
+	return nil
+}
+
+// validateHeaderMap applies the transport rules to headers built
+// programmatically, not only to SINK_HEADERS text.
+func validateHeaderMap(h http.Header) error {
+	for name, values := range h {
+		if !validHeaderName(name) {
+			return fmt.Errorf("header name %q is not valid", name)
+		}
+		for _, reserved := range []string{"Host", "Idempotency-Key", "X-Delivery-Id"} {
+			if strings.EqualFold(name, reserved) {
+				return fmt.Errorf("header %s is set by the engine and cannot be overridden", reserved)
+			}
+		}
+		for _, v := range values {
+			if err := validHeaderValue(v); err != nil {
+				return fmt.Errorf("header %q has an invalid value", name)
+			}
+		}
+	}
+	return nil
+}
+
+// sameOrigin compares scheme, host and effective port.
+func sameOrigin(a, b string) bool {
+	ua, err := url.Parse(a)
+	if err != nil {
+		return false
+	}
+	ub, err := url.Parse(b)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Hostname(), ub.Hostname()) &&
+		effectivePort(ua) == effectivePort(ub)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func maxInt() int { return int(^uint(0) >> 1) }
 
 // ParseSize understands plain bytes ("1048576") and KB/MB/GB (decimal) or
 // KiB/MiB/GiB (binary) suffixes, case-insensitive.

@@ -2,10 +2,10 @@
 // groups incoming messages into batches, writes each batch with one write(2)
 // and one fsync(2), and only then acknowledges every message of the batch.
 //
-// The guarantee is simple and honest: Append returns nil if, and only if, the
-// message has been written and synced to disk. Any disk error is propagated to
-// every message of the affected batch and puts the writer into a degraded state
-// (fast 503s) until a fresh file can be created again.
+// The guarantee is simple and honest: a receipt resolves nil if, and only if,
+// the message has been written and synced to disk. Any disk error is propagated
+// to every message of the affected batch and puts the writer into a degraded
+// state (fast 503s) until a fresh file can be created again.
 package wal
 
 import (
@@ -20,9 +20,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/fsutil"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/metrics"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/backoff"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/walfile"
 )
 
 var (
@@ -33,11 +34,22 @@ var (
 	// ErrClosed means the writer is shutting down.
 	ErrClosed = errors.New("wal: closed")
 	// ErrAckTimeout means the context ended while the message was in flight. The
-	// message may still be committed, and the caller MUST NOT reuse the buffer.
+	// message may still be committed; the result is indeterminate.
 	ErrAckTimeout = errors.New("wal: acknowledgement timed out")
+	// ErrAckNotQueued means the deadline had already expired before admission;
+	// nothing was enqueued.
+	ErrAckNotQueued = errors.New("wal: acknowledgement deadline expired before admission")
 	// ErrNewline is returned for payloads that would break the one-line framing.
 	ErrNewline = errors.New("wal: payload contains a newline")
+	// ErrTooLarge is returned for a framed payload larger than MAX_BATCH_BYTES;
+	// nothing was enqueued.
+	ErrTooLarge = errors.New("wal: payload exceeds the batch byte limit")
 )
+
+// MaxBatchBytesLimit bounds the single batch buffer. It mirrors
+// config.MaxBatchBytesLimit, which also validates it before this package sees
+// a value.
+const MaxBatchBytesLimit = 64 << 20
 
 // File is the subset of *os.File the writer needs; tests inject faults here.
 type File interface {
@@ -55,13 +67,26 @@ type Handoff interface {
 	Ready(path string)
 }
 
+// SizedHandoff is the optional richer handoff: the writer already knows the
+// size, so the spool can register the file before any filesystem operation.
+type SizedHandoff interface {
+	ReadySized(path string, size int64)
+}
+
+// HandoffRegistrar is implemented by a spool that wants the closed file in its
+// backlog registry before the writer queues the handoff. Register must be
+// in-memory only; ReadySized performs the filesystem transition later.
+type HandoffRegistrar interface {
+	Register(path string, size int64) bool
+}
+
 // Config tunes the writer. Zero values get sensible defaults in New.
 type Config struct {
 	Dir              string        // directory of the active file (ingestions/)
 	MaxFileSize      int64         // rotate once the file reaches this size
 	RotationInterval time.Duration // rotate a non-empty file after this long
 	MaxBatchSize     int           // max messages per group commit
-	MaxBatchBytes    int           // max bytes per group commit
+	MaxBatchBytes    int64         // max bytes per group commit, including LF
 	QueueSize        int           // capacity of the job queue
 	MaxInflightBytes int64         // admission limit for queued + committing bytes
 	Linger           time.Duration // optional wait to gather a larger batch (0 = commit asap)
@@ -71,6 +96,7 @@ type Config struct {
 	Open    Opener
 	Handoff Handoff
 	Logger  *slog.Logger
+	Metrics *metrics.Metrics
 	PID     int
 	Now     func() time.Time
 }
@@ -86,7 +112,7 @@ func (c *Config) defaults() {
 		c.MaxBatchSize = 256
 	}
 	if c.MaxBatchBytes <= 0 {
-		c.MaxBatchBytes = 1 << 20
+		c.MaxBatchBytes = (1 << 20) + 1
 	}
 	if c.QueueSize <= 0 {
 		c.QueueSize = 4096
@@ -106,6 +132,9 @@ func (c *Config) defaults() {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
+	if c.Metrics == nil {
+		c.Metrics = metrics.New()
+	}
 	if c.PID == 0 {
 		c.PID = os.Getpid()
 	}
@@ -114,21 +143,79 @@ func (c *Config) defaults() {
 	}
 }
 
-// openOS creates the file readable by the service user only: it holds whatever
-// the webhooks carried.
+// openOS creates the file readable by the service user only and publishes its
+// directory entry before returning: it holds whatever the webhooks carried.
 func openOS(path string) (File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+	return fsutil.CreateDurable(path)
+}
+
+// Receipt is the outcome of one admitted message. It can be resolved exactly
+// once without blocking the writer when nobody is waiting, and waited on more
+// than once after it has resolved.
+type Receipt struct {
+	done chan struct{}
+	once sync.Once
+
+	mu  sync.Mutex
+	err error
+}
+
+func newReceipt() *Receipt { return &Receipt{done: make(chan struct{})} }
+
+// NewReceipt returns an already resolved receipt. It is intended for tests and
+// embedders that provide their own Appender.
+func NewReceipt(err error) *Receipt {
+	r := newReceipt()
+	r.resolve(err)
+	return r
+}
+
+func (r *Receipt) resolve(err error) {
+	r.once.Do(func() {
+		r.mu.Lock()
+		r.err = err
+		r.mu.Unlock()
+		close(r.done)
+	})
+}
+
+// Wait returns the recorded outcome, the context error if it expires first, or
+// ErrAckTimeout when the deadline wins with the outcome still unknown.
+func (r *Receipt) Wait(ctx context.Context) error {
+	select {
+	case <-r.done:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.err
+	case <-ctx.Done():
+		// Prefer a result that was published at the same instant.
+		select {
+		case <-r.done:
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.err
+		default:
+		}
+		return fmt.Errorf("%w: %v", ErrAckTimeout, ctx.Err())
+	}
 }
 
 type job struct {
 	data []byte
-	done chan error
+	size int64
+	rec  *Receipt
+}
+
+type handoffFile struct {
+	path string
+	size int64
 }
 
 // Writer is the group-commit write-ahead log.
 type Writer struct {
 	cfg Config
 	log *slog.Logger
+	met *metrics.Metrics
 
 	jobs     chan job
 	quit     chan struct{}
@@ -137,11 +224,12 @@ type Writer struct {
 	healthy  atomic.Bool
 	inflight atomic.Int64
 	closeMu  sync.Once
+	admitMu  sync.Mutex // closing and publishing share this exclusion point
 
 	// handoff carries rotated files to their own goroutine, in order, so the
 	// rename and the directory fsyncs of a rotation never stall the next group
 	// commit. When it is full the writer waits: that is the backpressure.
-	handoff     chan string
+	handoff     chan handoffFile
 	handoffDone chan struct{}
 
 	// Owned by the run goroutine.
@@ -152,21 +240,31 @@ type Writer struct {
 	rotTimer  *time.Timer
 	batch     []byte
 	acks      []job
+	pending   *job
 }
 
 // New opens the first file synchronously (failing fast on a bad directory) and
 // starts the writer goroutine.
 func New(cfg Config) (*Writer, error) {
+	if cfg.MaxBatchBytes < 0 {
+		return nil, fmt.Errorf("wal: MAX_BATCH_BYTES must not be negative")
+	}
+	if cfg.MaxBatchBytes > MaxBatchBytesLimit {
+		return nil, fmt.Errorf("wal: MAX_BATCH_BYTES %d exceeds %d", cfg.MaxBatchBytes, MaxBatchBytesLimit)
+	}
 	cfg.defaults()
+	if cfg.MaxBatchBytes > MaxBatchBytesLimit {
+		return nil, fmt.Errorf("wal: MAX_BATCH_BYTES %d exceeds %d", cfg.MaxBatchBytes, MaxBatchBytesLimit)
+	}
 	w := &Writer{
 		cfg:         cfg,
 		log:         cfg.Logger,
+		met:         cfg.Metrics,
 		jobs:        make(chan job, cfg.QueueSize),
 		quit:        make(chan struct{}),
 		stopped:     make(chan struct{}),
-		handoff:     make(chan string, 64),
+		handoff:     make(chan handoffFile, 64),
 		handoffDone: make(chan struct{}),
-		batch:       make([]byte, 0, cfg.MaxBatchBytes+(64<<10)),
 	}
 	w.rotTimer = time.NewTimer(time.Hour)
 	w.rotTimer.Stop()
@@ -174,7 +272,7 @@ func New(cfg Config) (*Writer, error) {
 		return nil, err
 	}
 	w.healthy.Store(true)
-	metrics.Degraded.Set(0)
+	w.met.Degraded.Set(0)
 	go w.handoffLoop()
 	go w.run()
 	return w, nil
@@ -183,53 +281,87 @@ func New(cfg Config) (*Writer, error) {
 // Healthy reports whether the writer can currently persist data.
 func (w *Writer) Healthy() bool { return w.healthy.Load() && !w.closing.Load() }
 
-// Append blocks until payload is durable and returns nil, or returns the reason
-// it is not. payload must be a single line (no '\n'); the writer adds the
-// terminator. The writer owns payload until Append returns, except after
-// ErrAckTimeout, when it may still be read: the caller must then not reuse it.
-func (w *Writer) Append(ctx context.Context, payload []byte) error {
+// Done is closed once the writer goroutine has committed, closed and handed
+// off the active file. It may close after Close's context has expired.
+func (w *Writer) Done() <-chan struct{} { return w.stopped }
+
+// Submit copies payload, reserves its bytes and publishes it for persistence.
+// It returns as soon as the message is admitted; the copy is owned by the
+// writer, so the caller may reuse its buffer whatever the result. A nil error
+// means the returned receipt will resolve the durability outcome.
+func (w *Writer) Submit(ctx context.Context, payload []byte) (*Receipt, error) {
 	if bytes.IndexByte(payload, '\n') >= 0 {
-		return ErrNewline
-	}
-	if w.closing.Load() {
-		return ErrClosed
-	}
-	if !w.healthy.Load() {
-		return ErrUnavailable
+		return nil, ErrNewline
 	}
 	size := int64(len(payload)) + 1
-	if w.inflight.Add(size) > w.cfg.MaxInflightBytes {
-		w.inflight.Add(-size)
-		return ErrOverloaded
+	if size > w.cfg.MaxBatchBytes {
+		return nil, ErrTooLarge
 	}
-	j := job{data: payload, done: make(chan error, 1)}
+	if ctx.Err() != nil {
+		return nil, ErrAckNotQueued
+	}
+	if err := w.reserve(size); err != nil {
+		return nil, err
+	}
+	data := make([]byte, len(payload))
+	copy(data, payload)
+	rec := newReceipt()
+	j := job{data: data, size: size, rec: rec}
+
+	w.admitMu.Lock()
+	defer w.admitMu.Unlock()
+	if w.closing.Load() {
+		w.release(size)
+		return nil, ErrClosed
+	}
+	if !w.healthy.Load() {
+		w.release(size)
+		return nil, ErrUnavailable
+	}
+	if ctx.Err() != nil {
+		w.release(size)
+		return nil, ErrAckNotQueued
+	}
 	select {
 	case w.jobs <- j:
+		return rec, nil
 	default:
-		w.inflight.Add(-size)
-		return ErrOverloaded
-	}
-
-	select {
-	case err := <-j.done:
-		return err
-	case <-w.stopped:
-		select {
-		case err := <-j.done:
-			return err
-		default:
-			return ErrClosed
-		}
-	case <-ctx.Done():
-		return fmt.Errorf("%w: %v", ErrAckTimeout, ctx.Err())
+		w.release(size)
+		return nil, ErrOverloaded
 	}
 }
+
+// Append is the blocking convenience API: Submit followed by waiting for the
+// receipt. payload may be reused as soon as Append returns.
+func (w *Writer) Append(ctx context.Context, payload []byte) error {
+	rec, err := w.Submit(ctx, payload)
+	if err != nil {
+		return err
+	}
+	return rec.Wait(ctx)
+}
+
+func (w *Writer) reserve(size int64) error {
+	for {
+		used := w.inflight.Load()
+		if used > w.cfg.MaxInflightBytes || size > w.cfg.MaxInflightBytes-used {
+			return ErrOverloaded
+		}
+		if w.inflight.CompareAndSwap(used, used+size) {
+			return nil
+		}
+	}
+}
+
+func (w *Writer) release(size int64) { w.inflight.Add(-size) }
 
 // Close stops accepting messages, commits everything already queued, closes the
 // active file and hands it over. It waits for the writer goroutine or ctx.
 func (w *Writer) Close(ctx context.Context) error {
 	w.closeMu.Do(func() {
+		w.admitMu.Lock()
 		w.closing.Store(true)
+		w.admitMu.Unlock()
 		close(w.quit)
 	})
 	select {
@@ -261,6 +393,7 @@ func (w *Writer) run() {
 	for {
 		if w.f == nil {
 			// Degraded: refuse jobs quickly and keep trying to get a new file.
+			w.dropPending(ErrUnavailable)
 			if !armed {
 				retryTimer.Reset(retry)
 				armed = true
@@ -272,17 +405,24 @@ func (w *Writer) run() {
 				armed = false
 				if err := w.openFile(); err != nil {
 					w.log.Warn("wal still degraded", "err", err, "retry_in", retry)
-					retry = min(retry*2, w.cfg.RetryMax)
+					retry = backoff.Next(retry, w.cfg.RetryMax)
 					continue
 				}
 				w.log.Info("wal recovered")
 				retry = w.cfg.RetryMin
 				w.healthy.Store(true)
-				metrics.Degraded.Set(0)
+				w.met.Degraded.Set(0)
 			case <-w.quit:
 				w.failQueued(ErrClosed)
 				return
 			}
+			continue
+		}
+
+		if w.pending != nil {
+			j := *w.pending
+			w.pending = nil
+			w.commitFrom(j)
 			continue
 		}
 
@@ -306,10 +446,15 @@ func (w *Writer) run() {
 // handoffLoop hands rotated files over one at a time, in rotation order.
 func (w *Writer) handoffLoop() {
 	defer close(w.handoffDone)
-	for path := range w.handoff {
-		if w.cfg.Handoff != nil {
-			w.cfg.Handoff.Ready(path)
+	for f := range w.handoff {
+		if w.cfg.Handoff == nil {
+			continue
 		}
+		if h, ok := w.cfg.Handoff.(SizedHandoff); ok {
+			h.ReadySized(f.path, f.size)
+			continue
+		}
+		w.cfg.Handoff.Ready(f.path)
 	}
 }
 
@@ -319,44 +464,79 @@ func (w *Writer) commitFrom(first job) {
 	w.acks = w.acks[:0]
 	w.add(first)
 
-	if w.cfg.Linger > 0 {
+	// At most one job may wait for the next batch. Once it is set, no later
+	// job can be read: doing so would either reorder the queue or, worse,
+	// overwrite the pending job and leave its receipt unresolved for ever.
+	if w.cfg.Linger > 0 && !w.closing.Load() {
 		timer := time.NewTimer(w.cfg.Linger)
 	gather:
-		for w.batchRoom() {
+		for len(w.acks) < w.cfg.MaxBatchSize {
 			select {
 			case j := <-w.jobs:
+				if !w.canAdd(j) {
+					w.pending = &j
+					break gather
+				}
 				w.add(j)
 			case <-timer.C:
+				break gather
+			case <-w.quit:
 				break gather
 			}
 		}
 		timer.Stop()
 	}
-	for w.batchRoom() {
-		select {
-		case j := <-w.jobs:
-			w.add(j)
-			continue
-		default:
+	if w.pending == nil {
+		for len(w.acks) < w.cfg.MaxBatchSize {
+			select {
+			case j := <-w.jobs:
+				if !w.canAdd(j) {
+					w.pending = &j
+					break
+				}
+				w.add(j)
+				continue
+			default:
+			}
+			break
 		}
-		break
 	}
-	w.commit()
+	if len(w.acks) > 0 {
+		w.commit()
+	}
 }
 
-func (w *Writer) batchRoom() bool {
-	return len(w.acks) < w.cfg.MaxBatchSize && len(w.batch) < w.cfg.MaxBatchBytes
+func (w *Writer) canAdd(j job) bool {
+	return len(w.acks) < w.cfg.MaxBatchSize &&
+		j.size <= w.cfg.MaxBatchBytes-int64(len(w.batch))
 }
 
 func (w *Writer) add(j job) {
+	need := len(w.batch) + len(j.data) + 1
+	if cap(w.batch) < need {
+		newCap := need
+		if doubled := cap(w.batch) * 2; doubled > newCap {
+			newCap = doubled
+		}
+		if int64(newCap) > w.cfg.MaxBatchBytes {
+			newCap = int(w.cfg.MaxBatchBytes)
+		}
+		next := make([]byte, len(w.batch), newCap)
+		copy(next, w.batch)
+		w.batch = next
+	}
 	w.batch = append(w.batch, j.data...)
 	w.batch = append(w.batch, '\n')
+	j.data = nil // the batch owns the bytes; only the receipt and charge remain
 	w.acks = append(w.acks, j)
 }
 
 // commit writes and syncs the pending batch, then acknowledges every job with
 // the real outcome.
 func (w *Writer) commit() {
+	if len(w.acks) == 0 {
+		return
+	}
 	start := time.Now()
 	n, err := w.f.Write(w.batch)
 	if err == nil && n != len(w.batch) {
@@ -365,19 +545,23 @@ func (w *Writer) commit() {
 	if err == nil {
 		err = w.f.Sync()
 	}
-	metrics.FsyncMicros.Add(time.Since(start).Microseconds())
-	metrics.FsyncCount.Add(1)
+	w.met.FsyncMicros.Add(time.Since(start).Microseconds())
+	w.met.FsyncCount.Add(1)
 
 	if err != nil {
 		w.log.Error("wal commit failed; entering degraded mode", "err", err, "messages", len(w.acks))
+		// Mark degraded before resolving the receipts: a caller that sees the
+		// error must not observe Healthy()==true and race a new Submit into the
+		// abandoned file.
+		w.markDegraded()
 		w.resolveAll(fmt.Errorf("%w: %v", ErrUnavailable, err))
-		w.degrade()
+		w.degrade(n)
 		return
 	}
 
 	w.fileBytes += int64(n)
-	metrics.BatchMessages.Add(int64(len(w.acks)))
-	metrics.BatchCount.Add(1)
+	w.met.BatchMessages.Add(int64(len(w.acks)))
+	w.met.BatchCount.Add(1)
 	w.resolveAll(nil)
 
 	if w.fileBytes >= w.cfg.MaxFileSize {
@@ -386,30 +570,58 @@ func (w *Writer) commit() {
 }
 
 func (w *Writer) resolveAll(err error) {
-	for _, j := range w.acks {
-		w.resolve(j, err)
+	for i := range w.acks {
+		w.resolve(w.acks[i], err)
+		w.acks[i] = job{}
 	}
 	w.acks = w.acks[:0]
+	clear(w.batch)
+	w.batch = w.batch[:0]
 }
 
 func (w *Writer) resolve(j job, err error) {
-	w.inflight.Add(-(int64(len(j.data)) + 1))
+	w.release(j.size)
 	if err == nil {
-		metrics.Accepted.Add(1)
+		w.met.Accepted.Add(1)
 	}
-	j.done <- err // buffered: never blocks
+	j.rec.resolve(err)
+}
+
+func (w *Writer) dropPending(err error) {
+	if w.pending == nil {
+		return
+	}
+	j := *w.pending
+	w.pending = nil
+	w.resolve(j, err)
 }
 
 // degrade abandons the current file after a disk error. Whatever complete lines
 // it holds are handed over; the (possibly torn) tail is dealt with by the
 // processor. The writer then retries opening a new file with backoff.
-func (w *Writer) degrade() {
+func (w *Writer) markDegraded() {
+	w.admitMu.Lock()
 	w.healthy.Store(false)
-	metrics.Degraded.Set(1)
+	w.admitMu.Unlock()
+	w.met.Degraded.Set(1)
+}
+
+func (w *Writer) degrade(written int) {
 	w.rotTimer.Stop()
-	if tr, ok := w.f.(interface{ Truncate(int64) error }); ok {
-		_ = tr.Truncate(w.fileBytes) // drop the unsynced batch, best effort
+	w.failQueued(ErrUnavailable)
+	recoveredSize := w.fileBytes + int64(written)
+	if tr, ok := w.f.(interface{ Truncate(int64) error }); ok && written > 0 {
+		if err := tr.Truncate(w.fileBytes); err != nil {
+			w.log.Warn("cannot truncate WAL after failed commit", "err", err)
+		} else if err := w.f.Sync(); err != nil {
+			w.log.Warn("cannot confirm WAL truncation after failed commit", "err", err)
+		} else {
+			recoveredSize = w.fileBytes
+		}
 	}
+	// If we could not confirm the repair, preserve the file for recovery even
+	// when no prior batch in it was acknowledged. Count its possible bytes.
+	w.fileBytes = recoveredSize
 	w.closeCurrent()
 }
 
@@ -419,8 +631,8 @@ func (w *Writer) rotate() {
 	w.closeCurrent()
 	if err := w.openFile(); err != nil {
 		w.log.Error("cannot open next wal file; entering degraded mode", "err", err)
-		w.healthy.Store(false)
-		metrics.Degraded.Set(1)
+		w.markDegraded()
+		w.failQueued(ErrUnavailable)
 	}
 }
 
@@ -436,23 +648,35 @@ func (w *Writer) closeCurrent() {
 	path, size := w.path, w.fileBytes
 	w.f, w.path, w.fileBytes = nil, "", 0
 	if size == 0 {
-		_ = os.Remove(path)
+		if err := fsutil.RemoveWithRetry(path, 5); err != nil {
+			w.log.Warn("removing empty wal file", "file", filepath.Base(path), "err", err)
+		}
+		if err := fsutil.SyncDir(w.cfg.Dir); err != nil {
+			w.log.Warn("directory fsync after removing empty wal file failed", "dir", w.cfg.Dir, "err", err)
+		}
 		return
 	}
-	metrics.FilesRotated.Add(1)
-	w.handoff <- path
+	w.met.FilesRotated.Add(1)
+	// Register before the channel send: a full/slow handoff channel must not
+	// hide rotated files from backlog, readiness or MAX_BACKLOG_BYTES.
+	if h, ok := w.cfg.Handoff.(HandoffRegistrar); ok {
+		h.Register(path, size)
+	}
+	w.handoff <- handoffFile{path: path, size: size}
 }
 
 func (w *Writer) openFile() error {
 	w.seq++
-	name := spool.NewName(w.cfg.Now(), w.seq, w.cfg.PID)
+	name := walfile.NewName(w.cfg.Now(), w.seq, w.cfg.PID)
 	path := filepath.Join(w.cfg.Dir, name)
 	f, err := w.cfg.Open(path)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", path, err)
 	}
 	if err := fsutil.SyncDir(w.cfg.Dir); err != nil {
-		w.log.Warn("directory fsync failed", "dir", w.cfg.Dir, "err", err)
+		_ = f.Close()
+		_ = fsutil.RemoveWithRetry(path, 3)
+		return fmt.Errorf("confirm %s: %w", path, err)
 	}
 	w.f, w.path, w.fileBytes = f, path, 0
 	w.rotTimer.Reset(w.cfg.RotationInterval)
@@ -463,6 +687,10 @@ func (w *Writer) openFile() error {
 // drain commits everything that is still queued (shutdown path).
 func (w *Writer) drain() {
 	for {
+		if w.pending != nil {
+			w.flushPending()
+			continue
+		}
 		select {
 		case j := <-w.jobs:
 			if w.f == nil {
@@ -476,6 +704,19 @@ func (w *Writer) drain() {
 	}
 }
 
+func (w *Writer) flushPending() {
+	if w.pending == nil {
+		return
+	}
+	j := *w.pending
+	w.pending = nil
+	if w.f == nil {
+		w.resolve(j, ErrClosed)
+		return
+	}
+	w.commitFrom(j)
+}
+
 // finalize closes the active file for good.
 func (w *Writer) finalize() {
 	w.rotTimer.Stop()
@@ -484,6 +725,7 @@ func (w *Writer) finalize() {
 
 // failQueued answers every queued job with err (shutdown while degraded).
 func (w *Writer) failQueued(err error) {
+	w.dropPending(err)
 	for {
 		select {
 		case j := <-w.jobs:

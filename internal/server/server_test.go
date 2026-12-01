@@ -20,33 +20,58 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/wal"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 type fakeAppender struct {
-	mu       sync.Mutex
-	payloads []string
-	err      error
-	delay    time.Duration
+	mu         sync.Mutex
+	payloads   []string
+	err        error
+	delay      time.Duration
+	admitDelay time.Duration
 }
 
-func (f *fakeAppender) Append(ctx context.Context, p []byte) error {
-	if f.delay > 0 {
+type fakeReceipt struct {
+	err   error
+	delay time.Duration
+}
+
+func (r *fakeReceipt) Wait(ctx context.Context) error {
+	if r.delay > 0 {
 		select {
-		case <-time.After(f.delay):
+		case <-time.After(r.delay):
 		case <-ctx.Done():
 			return fmt.Errorf("%w: %v", wal.ErrAckTimeout, ctx.Err())
 		}
 	}
+	return r.err
+}
+
+func (f *fakeAppender) Submit(ctx context.Context, p []byte) (Receipt, error) {
+	f.mu.Lock()
+	admitDelay := f.admitDelay
+	f.mu.Unlock()
+	if admitDelay > 0 {
+		select {
+		case <-time.After(admitDelay):
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", wal.ErrAckNotQueued, ctx.Err())
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
-		return f.err
-	}
 	f.payloads = append(f.payloads, string(p))
-	return nil
+	return &fakeReceipt{err: f.err, delay: f.delay}, nil
+}
+
+func (f *fakeAppender) Append(ctx context.Context, p []byte) error {
+	r, err := f.Submit(ctx, p)
+	if err != nil {
+		return err
+	}
+	return r.Wait(ctx)
 }
 
 func (f *fakeAppender) got() []string {
@@ -65,7 +90,20 @@ func newServer(t *testing.T, w Appender, mutate func(*Config)) *Server {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	return New(cfg, w, nil, quiet)
+	s, err := New(cfg, w, nil, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func mustServer(t *testing.T, cfg Config, w Appender, backlog Backlog) *Server {
+	t.Helper()
+	s, err := New(cfg, w, backlog, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 func post(t *testing.T, s *Server, body string, hdr map[string]string) (int, string, http.Header) {
@@ -83,6 +121,13 @@ func post(t *testing.T, s *Server, body string, hdr map[string]string) (int, str
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b), resp.Header
+}
+
+func TestServer_CloseOnShutdownIsEnabled(t *testing.T) {
+	s := newServer(t, &fakeAppender{}, nil)
+	if !s.App().Server().CloseOnShutdown {
+		t.Fatal("in-flight responses during shutdown must carry Connection: close")
+	}
 }
 
 func TestHandler_ValidJSONIsAcknowledged(t *testing.T) {
@@ -205,14 +250,14 @@ func TestHandler_AckTimeoutIs503(t *testing.T) {
 
 func TestHandler_BacklogFullIs503(t *testing.T) {
 	w := &fakeAppender{}
-	s := New(Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(101), quiet)
+	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(101))
 	if code, _, _ := post(t, s, `{"a":1}`, nil); code != 503 {
 		t.Fatalf("status %d, want 503", code)
 	}
 	if len(w.got()) != 0 {
 		t.Fatal("message accepted despite a full backlog")
 	}
-	s = New(Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(100), quiet)
+	s = mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(100))
 	if code, _, _ := post(t, s, `{"a":1}`, nil); code != 200 {
 		t.Fatalf("status %d at the limit, want 200", code)
 	}
@@ -392,7 +437,7 @@ func TestHandler_ForwardedForIsIgnoredWithoutTrustedProxies(t *testing.T) {
 
 // Sender errors are reported as such even while the engine sheds load.
 func TestHandler_InvalidJSONIsRefusedEvenWithFullBacklog(t *testing.T) {
-	s := New(Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, &fakeAppender{}, fakeBacklog(101), quiet)
+	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, &fakeAppender{}, fakeBacklog(101))
 	if code, _, _ := post(t, s, `not json`, nil); code != 400 {
 		t.Fatalf("status %d, want 400", code)
 	}
@@ -411,7 +456,7 @@ func (f fakeSpool) FailedBytes() int64  { return f.failed }
 func TestHandler_FailedDirFullIs503(t *testing.T) {
 	w := &fakeAppender{}
 	cfg := Config{MaxMessageSize: 1 << 20, MaxFailedBytes: 100}
-	s := New(cfg, w, fakeSpool{failed: 101}, quiet)
+	s := mustServer(t, cfg, w, fakeSpool{failed: 101})
 	code, body, hdr := post(t, s, `{"a":1}`, nil)
 	if code != 503 || !strings.Contains(body, "failed_full") || hdr.Get("Retry-After") == "" {
 		t.Fatalf("status %d (%s), want 503 failed_full with Retry-After", code, body)
@@ -419,11 +464,11 @@ func TestHandler_FailedDirFullIs503(t *testing.T) {
 	if len(w.got()) != 0 {
 		t.Fatal("message accepted although failed/ is over its limit")
 	}
-	if code, _, _ := post(t, New(cfg, w, fakeSpool{failed: 100}, quiet), `{"a":1}`, nil); code != 200 {
+	if code, _, _ := post(t, mustServer(t, cfg, w, fakeSpool{failed: 100}), `{"a":1}`, nil); code != 200 {
 		t.Fatalf("at the limit: status %d, want 200", code)
 	}
 	cfg.MaxFailedBytes = 0
-	if code, _, _ := post(t, New(cfg, w, fakeSpool{failed: 1 << 40}, quiet), `{"a":1}`, nil); code != 200 {
+	if code, _, _ := post(t, mustServer(t, cfg, w, fakeSpool{failed: 1 << 40}), `{"a":1}`, nil); code != 200 {
 		t.Fatalf("0 disables the limit: status %d, want 200", code)
 	}
 }

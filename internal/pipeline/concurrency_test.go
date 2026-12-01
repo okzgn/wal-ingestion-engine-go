@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/sink"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/sink"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
 
 // slowSink is a destination with latency: unlike fakeSink it does not hold a

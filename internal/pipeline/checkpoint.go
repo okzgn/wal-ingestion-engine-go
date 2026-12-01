@@ -2,9 +2,14 @@ package pipeline
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
+	"path/filepath"
+
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
 )
 
 const (
@@ -20,18 +25,24 @@ const (
 // value stays valid. If both slots are unreadable the value is 0, which makes
 // the whole file be reprocessed: safe under at-least-once delivery.
 type Checkpoint struct {
-	f    *os.File
-	next int // slot the next Save writes to
+	f         *os.File
+	dir       string
+	dirSynced bool
+	next      int // slot the next Save writes to
 }
 
 // OpenCheckpoint opens (creating if needed) the checkpoint and returns its value.
 func OpenCheckpoint(path string) (*Checkpoint, uint64, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: path is the checkpoint next to a spool data file
 	if err != nil {
 		return nil, 0, fmt.Errorf("open checkpoint: %w", err)
 	}
 	buf := make([]byte, slotSize*slots)
-	n, _ := f.ReadAt(buf, 0) // a short read just yields invalid slots
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("read checkpoint: %w", err)
+	}
 	buf = buf[:n]
 
 	var best uint64
@@ -45,23 +56,53 @@ func OpenCheckpoint(path string) (*Checkpoint, uint64, error) {
 			best, bestSlot = v, s
 		}
 	}
-	c := &Checkpoint{f: f}
+	c := &Checkpoint{f: f, dir: filepath.Dir(path)}
 	if bestSlot >= 0 {
 		c.next = (bestSlot + 1) % slots
+	}
+	// A readable slot is not proof that it survived a power loss: the previous
+	// Save may have failed after WriteAt or after fsync. Confirming the file and
+	// its directory here makes every value this function returns durable before
+	// the caller can skip the final Save and start cleanup.
+	if err := c.Confirm(); err != nil {
+		_ = f.Close()
+		return nil, 0, err
 	}
 	return c, best, nil
 }
 
-// Save durably records that the first line lines are handled.
+// Confirm makes the checkpoint data and its directory entry durable without
+// writing a new value. Save also calls it indirectly through its own barriers;
+// OpenCheckpoint uses it when resuming from a slot written by a previous run.
+func (c *Checkpoint) Confirm() error {
+	if err := c.f.Sync(); err != nil {
+		return fmt.Errorf("sync checkpoint: %w", err)
+	}
+	if !c.dirSynced {
+		if err := fsutil.SyncDir(c.dir); err != nil {
+			return fmt.Errorf("sync checkpoint directory: %w", err)
+		}
+		c.dirSynced = true
+	}
+	return nil
+}
+
+// Save durably records that the first line lines are handled. The write must be
+// complete, the file must be synced, and the first publication of the checkpoint
+// name must be confirmed with a directory barrier before the slot advances.
 func (c *Checkpoint) Save(line uint64) error {
 	var b [slotSize]byte
 	binary.LittleEndian.PutUint64(b[:8], line)
 	binary.LittleEndian.PutUint32(b[8:], crc32.ChecksumIEEE(b[:8]))
-	if _, err := c.f.WriteAt(b[:], int64(c.next*slotSize)); err != nil {
+	n, err := c.f.WriteAt(b[:], int64(c.next*slotSize))
+	if err != nil {
 		return fmt.Errorf("write checkpoint: %w", err)
 	}
-	if err := c.f.Sync(); err != nil {
-		return fmt.Errorf("sync checkpoint: %w", err)
+	if n != len(b) {
+		return fmt.Errorf("write checkpoint: short write %d of %d", n, len(b))
+	}
+	if err := c.Confirm(); err != nil {
+		return err
 	}
 	c.next = (c.next + 1) % slots
 	return nil

@@ -1,0 +1,134 @@
+name: Release
+
+# Pushing a version tag (v3.0.0, v3.1.0-rc.1) runs the whole CI on the tagged
+# commit, then publishes:
+#   - Linux (amd64, arm64) and Windows (amd64) archives plus SHA256SUMS, as a
+#     GitHub release whose notes are the tag's section of CHANGELOG.md;
+#   - a linux/amd64 + linux/arm64 image on ghcr.io with SBOM and provenance.
+# A tag with a hyphen is a pre-release: it never moves latest, 3 or 3.0.
+# macOS is not a release target: its fsync does not flush the drive cache.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  binaries:
+    name: binaries and GitHub release
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: the tag matches the module major version
+        run: |
+          major="${GITHUB_REF_NAME%%.*}"
+          module="$(go list -m)"
+          case "$module" in
+            */"$major") ;;
+            *) echo "tag $GITHUB_REF_NAME does not match module $module"; exit 1 ;;
+          esac
+
+      - name: release notes from CHANGELOG.md
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 == "## " tag || index($0, "## " tag " ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "CHANGELOG.md has no section for $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: build archives
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          pkg="$(go list -m)/internal/buildinfo"
+          ldflags="-s -w -X ${pkg}.version=${GITHUB_REF_NAME} -X ${pkg}.revision=${GITHUB_SHA}"
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            name="ingestor_${version}_${os}_${arch}"
+            exe=ingestor
+            if [ "$os" = windows ]; then exe=ingestor.exe; fi
+            mkdir -p "dist/$name"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "dist/$name/$exe" ./cmd/ingestor
+            cp LICENSE README.md CHANGELOG.md SECURITY.md .env.example "dist/$name/"
+            if [ "$os" = windows ]; then
+              (cd dist && zip -qr "$name.zip" "$name")
+            else
+              cp deploy/wal-ingestor.service "dist/$name/"
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          (cd dist && sha256sum -- *.tar.gz *.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
+          "dist/ingestor_${version}_linux_amd64/ingestor" version | tee /dev/stderr | grep -qF "ingestor $GITHUB_REF_NAME (commit ${GITHUB_SHA:0:12}"
+
+      - name: publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS
+
+  image:
+    name: container image
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: build and push
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          tags=(--tag "$image:$version")
+          case "$version" in
+            *-*) ;;
+            *) tags+=(--tag "$image:${version%.*}" --tag "$image:${version%%.*}" --tag "$image:latest") ;;
+          esac
+          docker buildx create --name release --driver docker-container --use
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION="$GITHUB_REF_NAME" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --provenance=mode=max --sbom=true \
+            "${tags[@]}" --push .
+
+      - name: the published image reports its build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          docker run --rm "$image" version | grep -F "ingestor $GITHUB_REF_NAME (commit ${GITHUB_SHA:0:12}"

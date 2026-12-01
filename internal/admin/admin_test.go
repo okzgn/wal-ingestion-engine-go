@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/okzgn/wal-ingestion-engine-go/internal/metrics" // registers the expvar counters
+	_ "github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics" // registers the expvar counters
 )
 
 func get(h http.Handler, path string) (int, string) {

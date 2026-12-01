@@ -1,5 +1,141 @@
 # Changelog
 
+## v3.0.0 — 2026-12-01
+
+The first release after v2.2.0. It closes the eighteen findings of the v2.2.0 review (`H-01` to
+`H-18`) without changing the on-disk formats, fixes one more delivery bug found while preparing the
+release, and makes every build identifiable. It is a **major** release because HTTP, configuration,
+metric, deployment and module-path contracts changed: read
+[Upgrading from v2](README.md#upgrading-from-v2) before deploying. A v2.x data directory is picked
+up as it is.
+
+### Breaking changes at a glance
+
+* The Go module path is `github.com/okzgn/wal-ingestion-engine-go/v3`
+  (`go install github.com/okzgn/wal-ingestion-engine-go/v3/cmd/ingestor@v3.0.0`).
+* Startup refuses settings v2 accepted: `MAX_BATCH_BYTES` below `MAX_MESSAGE_SIZE+1` (for example an
+  explicit `1MiB` with the default 1 MiB body), `MAX_BODY_MEMORY` below `2*MAX_MESSAGE_SIZE+1`, `Host`
+  in `SINK_HEADERS`, and control characters in `SINK_AUTHORIZATION`.
+* The Docker image binds the admin listener to `127.0.0.1:9090` and exposes only `8080`: an HTTP
+  health probe from outside the container stops working. Use the exec probes `ingestor healthcheck`
+  and `ingestor healthcheck -ready`, or set `ADMIN_ADDR` explicitly.
+* `503 ack_timeout` is indeterminate (the message may still be stored); `503 ack_not_queued` is new.
+  Refused bodies are no longer drained.
+* `accepted` counts messages confirmed in the WAL; `http_ack_ok` counts `200` responses.
+* `MAX_LINE_ATTEMPTS` gives up only on evidence produced after the failure, and `MAX_FILE_ATTEMPTS`
+  counts only consecutive delivery stalls on the same line.
+
+### Fixed: found while preparing the release
+
+* While the engine looked for evidence to give up on a stuck message (`MAX_LINE_ATTEMPTS`), a
+  neighbouring line that can never be delivered (invalid JSON, invalid UTF-8, torn, or longer than
+  the 16 MiB line limit) was sent to the destination when its dead letter could not be made durable
+  (`failed/` full or unwritable). The write error only left an inner `switch`, so the line was
+  offered as if it were the evidence; an oversized one went out as its first 16 MiB. The attempt now
+  stops, keeps the file and the checkpoint, and never offers such a line to the sink
+  (`TestProcessor_EvidenceNeverDeliversAnUnwritableInvalidLine`).
+
+### Added
+
+* `ingestor healthcheck -ready` probes `/readyz`, so a container whose admin listener stays on
+  loopback can still have a readiness probe (Kubernetes `exec`).
+* `ingestor version` (also `-version`/`--version`) prints the version, commit, Go version and
+  platform. The same data is logged in a new `starting` line, added to the `ready` line, and served
+  as a `build` object in `/debug/vars`. Release builds stamp it with `-ldflags -X`; other builds use
+  what the Go toolchain records (module version or VCS tag, and commit).
+* Release workflow (`.github/workflows/release.yml`): a `v*` tag runs the whole CI on the tagged
+  commit, then publishes Linux (amd64, arm64) and Windows (amd64) archives with `SHA256SUMS`, and a
+  multi-arch image to `ghcr.io` with SBOM and provenance attestations. Release notes come from this
+  file; a tag with a hyphen is a pre-release and never moves `latest`.
+* The Dockerfile cross-compiles from the build platform (no emulation for `arm64`), accepts
+  `VERSION`/`REVISION` build arguments and sets the OCI image labels.
+
+### Changed: internal
+
+* `Processor.ProcessFile` was one 600-line function whose state lived in closures; it is now an
+  `attempt` type with one method per step, and the classification of lines that can never be
+  delivered exists once instead of three times. Behaviour is unchanged apart from the fix above and
+  one stricter rule: an earlier dead-letter durability error is never cleared by a later successful
+  write.
+
+### Fixed: correctness and durability
+
+* A job that does not fit in the current WAL batch can no longer overwrite another pending job: every
+  admitted receipt is resolved exactly once and its reservation is released (`H-08`, `H-11`).
+* Checkpoints are confirmed (file and directory) before a resumed slot authorizes cleanup; a readable
+  slot left by a failed `Sync` is no longer treated as durable (`H-05`, `H-07`).
+* Pending dead-letter decisions survive a failed `.bad` append, so a resume does not call the sink
+  again for a line that was already decided (`H-05`).
+* Dead-letter journals are named `.bad.txn`, are synced before retirement, and are re-synced when a
+  previous truncation did not confirm its `Sync` (`H-06`).
+* A `.done.delete` v1 marker never removes the `.list`; a valid `.done` prefix is imported only when
+  every claimed line is valid JSON/UTF-8, otherwise the file is reprocessed (`H-06`).
+* `failed/` uses an atomic snapshot with explicit reservations: an external delete drops a stale
+  local over-estimate instead of keeping admission at `503` (`H-12`).
+* Rotated files are registered in the backlog before entering the WAL handoff channel (`H-17`).
+* Startup failures after the WAL opens keep the spool lock until the writer really stops; admin
+  shutdown closes active connections when its deadline expires (`H-15`).
+* `SINK_AUTHORIZATION` is validated as an HTTP header value at startup; `healthcheck` returns 2 for a
+  malformed host; `server.New` rejects incompatible timestamp overrides (`H-16`, `H-18`).
+* `validPprofSeconds` applies only to pprof, so health and metrics ignore `?seconds=`, and bodies are
+  read directly without a `CopyN` buffer outside `MAX_BODY_MEMORY` (`H-03`, `H-10`).
+* HMAC freshness compares integer seconds against `now ± tolerance`; an extreme timestamp can no
+  longer saturate a duration and wrap into the accepted window (`H-01`).
+* Non-UTF-8 bodies get `400 invalid_json` before the WAL; a historical line that is not UTF-8 is
+  preserved byte for byte in `.bad` instead of being sent as replacement-character JSON (`H-09`).
+* Dead-letter appends are journalled (`.bad.txn`): an interrupted append is truncated to its last
+  durable offset, and the checkpoint is saved only after the journal is retired (`H-05`, `H-06`).
+* A processed file passes through a reserved `.list.gc` name; its final checkpoint is durable
+  before cleanup starts, and a retry resumes from the names that exist (`H-05`).
+* Quarantine publishes a durable marker first and resumes partial transitions after a restart (`H-07`).
+* `MAX_FILE_ATTEMPTS` counts only consecutive delivery stalls on the same line; operational
+  failures use a separate backoff and never quarantine a file (`H-06`).
+* Checkpoint saves verify full writes, file syncs and the first directory publication; a real read
+  error is no longer treated as offset zero (`H-07`).
+* `MAX_BATCH_BYTES` is a disk-byte ceiling including record terminators, validated before `int`
+  conversion and capped at 64 MiB; the default is `1048577` so a 1 MiB body still fits (`H-11`).
+* The WAL copies admitted payloads and uses a receipt, so a caller may reuse its buffer after any
+  result; admission and shutdown share one exclusion point (`H-08`).
+* A panic in a request, preflight or custom sink is isolated; it cannot kill the process or become
+  delivery evidence (`H-18`).
+
+### Changed contracts
+
+* `503 ack_timeout` is **indeterminate** (the message may still commit), not a refusal. A deadline
+  that expired before admission is `503 ack_not_queued`. `accepted` now means confirmed in the WAL;
+  `http_ack_ok` counts selected `200`s.
+* Refused bodies are not drained: the server sets `Connection: close` and returns immediately.
+  Clients that were already transmitting may see a reset instead of the status (`H-02`).
+* `MAX_BODY_MEMORY` now covers raw body plus compaction scratch and therefore needs at least
+  `2*MAX_MESSAGE_SIZE+1`; `MAX_BATCH_BYTES` needs at least `MAX_MESSAGE_SIZE+1` (`H-10`, `H-11`).
+* `SINK_HEADERS` rejects reserved `Host` as well as `Idempotency-Key`/`X-Delivery-Id`, and applies
+  the transport's control-character rules (`H-16`).
+* Giving up requires evidence produced after the failure: a later real delivery or a same-origin
+  `SINK_PROBE_URL` probe; earlier successes and other files do not count (`H-04`).
+* Backlog accounting is one registry from handoff onward; `handoff_pending_bytes`,
+  `backlog_unknown_time_files` and a per-instance `/debug/vars` were added (`H-12`, `H-17`).
+* Shutdown uses one deadline (HTTP 60%, WAL 85%, then workers/spool), releases `spool.lock` only
+  after real writers stop, and keeps a finalizer on timeout (`H-15`).
+
+### Added and deployment
+
+* `SINK_PROBE_URL` (empty by default).
+* `ingestor healthcheck [-admin-addr addr]`, with IPv4/IPv6 fallback, no proxy and no redirects.
+* pprof requires a loopback listener, has a bounded `seconds`, and no longer exposes `cmdline`;
+  admin responses have a write deadline (`H-03`).
+* systemd `WorkingDirectory` and `.env.example` no longer pin a relative `DATA_DIR` (`H-14`).
+* Docker admin binds loopback, `/data` is `0700`, only `8080` is exposed, and base images are pinned
+  by tag and multiarch digest (`H-03`, `H-18`).
+* File-name formatting/parsing moved to `internal/walfile`; signature schemes to
+  `internal/signature`; the global `G304` lint exclusion was removed (`H-18`).
+
+### Verification
+
+Existing package tests, the power-loss and graceful-shutdown end-to-end tests, and the new
+targeted tests for HMAC boundaries, UTF-8, batch accounting, journals, backlog naming, healthcheck
+precedence, evidence search and link-time version stamping pass on Windows; Linux CI covers the
+same suite with `-race`. Not verified: a physical power cut on dedicated hardware.
+
 ## v2.2.0
 
 A second review, this time with measurements against the real binary: one way left to lose an

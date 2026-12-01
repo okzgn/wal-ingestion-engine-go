@@ -21,11 +21,32 @@ import (
 // a crash or a retry), so destinations should deduplicate on it. The key is
 // deterministic, "<file name>:<line number>", and is the same on every attempt.
 //
+// line is borrowed read-only until Deliver returns. It must not be retained or
+// modified; copy it if the implementation needs it later. Deliver must respect
+// ctx and must not leave asynchronous work using the buffer.
+//
 // Deliver must return an error wrapped in PermanentError when retrying cannot
 // help (the destination rejected the message for good). Any other error is
 // considered transient and is retried.
 type Sink interface {
 	Deliver(ctx context.Context, key string, line []byte) error
+}
+
+// Prepared is one line prepared for delivery. The line stays borrowed for the
+// life of the function; each invocation may build a fresh request.
+type Prepared func(ctx context.Context) error
+
+// Preparer is implemented by sinks that can resolve per-line metadata (the
+// idempotency key, for example) once, before the retry loop.
+type Preparer interface {
+	Prepare(key string, line []byte) (Prepared, error)
+}
+
+// Prober is implemented by sinks that can check destination availability
+// without sending a message. It is used only when a file has no next line that
+// could serve as real delivery evidence.
+type Prober interface {
+	Probe(ctx context.Context) error
 }
 
 // PermanentError marks a delivery failure that must not be retried.
@@ -34,9 +55,23 @@ type PermanentError struct{ Err error }
 func (e *PermanentError) Error() string { return "permanent: " + e.Err.Error() }
 func (e *PermanentError) Unwrap() error { return e.Err }
 
+// InternalError marks a failure inside a sink implementation (including a
+// recovered panic). It is operational: it never counts as delivery evidence
+// and never activates give-up.
+type InternalError struct{ Err error }
+
+func (e *InternalError) Error() string { return "sink internal error: " + e.Err.Error() }
+func (e *InternalError) Unwrap() error { return e.Err }
+
 // IsPermanent reports whether err is, or wraps, a PermanentError.
 func IsPermanent(err error) bool {
 	var p *PermanentError
+	return errors.As(err, &p)
+}
+
+// IsInternal reports whether err is, or wraps, an InternalError.
+func IsInternal(err error) bool {
+	var p *InternalError
 	return errors.As(err, &p)
 }
 
@@ -65,8 +100,12 @@ type HTTPConfig struct {
 	URL     string
 	Timeout time.Duration // per delivery; 0 = 10s
 
-	// MaxConns is the number of idle connections kept to the destination. Make
-	// it at least the number of workers so every worker keeps a warm one.
+	// ProbeURL, when set, is a same-origin endpoint used as availability
+	// evidence when no real message can serve as the probe.
+	ProbeURL string
+
+	// MaxConns bounds both idle and active connections per destination host.
+	// It must be at least WORKERS x SINK_CONCURRENCY.
 	MaxConns int
 
 	// Authorization, when not empty, is sent verbatim as the Authorization
@@ -74,7 +113,8 @@ type HTTPConfig struct {
 	Authorization string
 
 	// Headers are added to every delivery. Content-Type defaults to
-	// application/json and may be overridden here; Idempotency-Key may not.
+	// application/json and may be overridden here; Host, Idempotency-Key and
+	// X-Delivery-Id may not.
 	Headers http.Header
 
 	// PermanentStatuses replaces DefaultPermanentStatuses when not nil.
@@ -129,13 +169,18 @@ func NewHTTP(cfg HTTPConfig) *HTTP {
 				Proxy:               http.ProxyFromEnvironment,
 				MaxIdleConns:        cfg.MaxConns,
 				MaxIdleConnsPerHost: cfg.MaxConns,
+				MaxConnsPerHost:     cfg.MaxConns,
 				IdleConnTimeout:     60 * time.Second,
 				TLSHandshakeTimeout: 10 * time.Second,
 				ForceAttemptHTTP2:   true,
+				DisableCompression:  true, // response bodies are discarded
 			},
 		},
 	}
 }
+
+// CloseIdleConnections releases pooled connections after the last use.
+func (h *HTTP) CloseIdleConnections() { h.client.CloseIdleConnections() }
 
 // ParsePointer splits a JSON Pointer (RFC 6901) into its reference tokens.
 // The empty pointer means "no pointer" and yields nil.
@@ -165,41 +210,18 @@ const maxMessageKey = 200
 // as an idempotency key. It reports false when there is no pointer, when the
 // value is missing or is not a string or a number, or when it could not go in
 // a header (empty, too long, or with characters a header value cannot hold).
+//
+// The document is traversed once with json.Decoder tokens: irrelevant branches
+// are skipped without building maps, and a repeated object name keeps its last
+// occurrence even when that occurrence does not resolve to a scalar.
 func MessageKey(line []byte, pointer []string) (string, bool) {
 	if pointer == nil {
 		return "", false
 	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber() // keep large identifiers exact
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return "", false
-	}
-	for _, token := range pointer {
-		switch node := doc.(type) {
-		case map[string]any:
-			next, ok := node[token]
-			if !ok {
-				return "", false
-			}
-			doc = next
-		case []any:
-			i, err := strconv.Atoi(token)
-			if err != nil || i < 0 || i >= len(node) || (len(token) > 1 && token[0] == '0') {
-				return "", false
-			}
-			doc = node[i]
-		default:
-			return "", false
-		}
-	}
-	var key string
-	switch v := doc.(type) {
-	case string:
-		key = v
-	case json.Number:
-		key = v.String()
-	default:
+	key, ok := resolveValue(dec, pointer)
+	if !ok {
 		return "", false
 	}
 	if key == "" || len(key) > maxMessageKey {
@@ -213,10 +235,125 @@ func MessageKey(line []byte, pointer []string) (string, bool) {
 	return key, true
 }
 
-// Deliver implements Sink. 2xx is success; a status in PermanentStatuses is
-// permanent; everything else, redirects and network errors included, is
-// transient.
+func resolveValue(dec *json.Decoder, tokens []string) (string, bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", false
+	}
+	if len(tokens) == 0 {
+		switch v := tok.(type) {
+		case string:
+			return v, true
+		case json.Number:
+			return v.String(), true
+		case json.Delim:
+			_ = skipAfterDelim(dec, v)
+		}
+		return "", false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return "", false
+	}
+	switch delim {
+	case '{':
+		var last string
+		found := false
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return "", false
+			}
+			key, ok := kt.(string)
+			if !ok {
+				return "", false
+			}
+			if key == tokens[0] {
+				last, found = resolveValue(dec, tokens[1:]) // last wins, even when false
+			} else if err := skipValue(dec); err != nil {
+				return "", false
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return "", false
+		}
+		return last, found
+	case '[':
+		idx, err := strconv.Atoi(tokens[0])
+		valid := err == nil && idx >= 0 && (len(tokens[0]) == 1 || tokens[0][0] != '0')
+		var out string
+		found := false
+		for i := 0; dec.More(); i++ {
+			if valid && i == idx {
+				out, found = resolveValue(dec, tokens[1:])
+			} else if err := skipValue(dec); err != nil {
+				return "", false
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return "", false
+		}
+		return out, found
+	default:
+		return "", false
+	}
+}
+
+func skipValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	return skipAfterDelim(dec, delim)
+}
+
+func skipAfterDelim(dec *json.Decoder, delim json.Delim) error {
+	if delim != '{' && delim != '[' {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+// Prepare resolves the sender's key once and returns a delivery function that
+// builds a fresh request for every attempt.
+func (h *HTTP) Prepare(key string, line []byte) (Prepared, error) {
+	own, _ := MessageKey(line, h.pointer) // no pointer or no usable value = engine key
+	return func(ctx context.Context) error {
+		return h.deliver(ctx, key, own, line)
+	}, nil
+}
+
+// Deliver implements Sink.
 func (h *HTTP) Deliver(ctx context.Context, key string, line []byte) error {
+	prepared, err := h.Prepare(key, line)
+	if err != nil {
+		return err
+	}
+	return prepared(ctx)
+}
+
+func (h *HTTP) deliver(ctx context.Context, engineKey, ownKey string, line []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.cfg.URL, bytes.NewReader(line))
 	if err != nil {
 		return &PermanentError{Err: err}
@@ -234,9 +371,10 @@ func (h *HTTP) Deliver(ctx context.Context, key string, line []byte) error {
 	if h.cfg.Authorization != "" {
 		req.Header.Set("Authorization", h.cfg.Authorization)
 	}
-	req.Header.Set(DeliveryIDHeader, key)
-	if own, ok := MessageKey(line, h.pointer); ok {
-		key = own
+	req.Header.Set(DeliveryIDHeader, engineKey)
+	key := engineKey
+	if ownKey != "" {
+		key = ownKey
 	}
 	req.Header.Set("Idempotency-Key", key)
 
@@ -245,7 +383,7 @@ func (h *HTTP) Deliver(ctx context.Context, key string, line []byte) error {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	drainResponse(resp)
 
 	code := resp.StatusCode
 	switch {
@@ -259,4 +397,50 @@ func (h *HTTP) Deliver(ctx context.Context, key string, line []byte) error {
 	default:
 		return fmt.Errorf("destination returned %d", code)
 	}
+}
+
+// drainResponse discards a bounded amount of the response so a keep-alive
+// connection can be reused. A body known to be larger than the cap, or one
+// that does not reach EOF within it, is simply closed; the status already
+// carries the delivery classification.
+func drainResponse(resp *http.Response) {
+	const maxDiscard = 64 << 10
+	if resp.ContentLength > maxDiscard {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDiscard+1))
+}
+
+// Probe performs the optional destination check. It never sends the message,
+// its payload or its idempotency headers.
+func (h *HTTP) Probe(ctx context.Context) error {
+	if h.cfg.ProbeURL == "" {
+		return fmt.Errorf("no SINK_PROBE_URL is configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.ProbeURL, nil)
+	if err != nil {
+		return err
+	}
+	for name, values := range h.cfg.Headers {
+		for i, v := range values {
+			if i == 0 {
+				req.Header.Set(name, v)
+			} else {
+				req.Header.Add(name, v)
+			}
+		}
+	}
+	if h.cfg.Authorization != "" {
+		req.Header.Set("Authorization", h.cfg.Authorization)
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	drainResponse(resp)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	return fmt.Errorf("probe returned %d", resp.StatusCode)
 }

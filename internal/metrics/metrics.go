@@ -1,91 +1,141 @@
-// Package metrics exposes the engine counters through the standard expvar
-// registry (served by the admin endpoint at /debug/vars).
+// Package metrics holds one engine instance's counters. A Metrics is created
+// per process and injected into the server, WAL, spool, pipeline and admin
+// endpoints; it never registers anything in the global expvar registry, so two
+// engine instances in one test process cannot overwrite each other's values.
 package metrics
 
 import (
 	"expvar"
-	"math"
-	"sync/atomic"
 	"time"
 )
 
-var (
-	// Accepted counts webhooks acknowledged with 200 (durably on disk).
-	Accepted = expvar.NewInt("accepted")
-	// Rejected counts rejected requests by reason (invalid_json, too_large, ...).
-	Rejected = expvar.NewMap("rejected")
-
-	// AckLatencyMicros / AckCount allow deriving the mean ack latency.
-	AckLatencyMicros = expvar.NewInt("ack_latency_us_sum")
-	AckCount         = expvar.NewInt("ack_count")
-
-	// FsyncMicros / FsyncCount measure the cost of each group commit.
-	FsyncMicros = expvar.NewInt("fsync_us_sum")
-	FsyncCount  = expvar.NewInt("fsync_count")
-
-	// BatchMessages / BatchCount give the mean group-commit batch size.
-	BatchMessages = expvar.NewInt("batch_messages_sum")
-	BatchCount    = expvar.NewInt("batch_count")
-
-	FilesRotated = expvar.NewInt("files_rotated")
-	// Degraded is 1 while the WAL cannot persist data.
-	Degraded = expvar.NewInt("degraded")
-
-	BacklogFiles = expvar.NewInt("backlog_files")
-	BacklogBytes = expvar.NewInt("backlog_bytes")
-	// HandoffPending counts rotated files that could not be moved to
-	// processing/ yet and are being retried. Anything above 0 for long means
-	// the data directory needs attention.
-	HandoffPending = expvar.NewInt("handoff_pending")
-
-	Delivered    = expvar.NewInt("delivered")
-	Retried      = expvar.NewInt("retried")
-	DeadLettered = expvar.NewInt("dead_lettered")
-
-	// FilesPostponed counts the times a file had to be put back for later
-	// because the destination kept failing. A steady climb means an outage.
-	FilesPostponed = expvar.NewInt("files_postponed")
-	// StalledLines is the number of files currently stuck on one message.
-	StalledLines = expvar.NewInt("stalled_lines")
-	// GivenUp counts messages dead-lettered by MAX_LINE_ATTEMPTS: the
-	// destination accepted other messages but kept failing on these.
-	GivenUp = expvar.NewInt("given_up")
-)
-
-// backlogOldest returns the age of the oldest file still waiting.
-var backlogOldest atomic.Pointer[func() time.Duration]
-
-func init() {
-	// backlog_oldest_seconds is the one number to alert on: it grows while
-	// messages wait, whatever the reason (slow or failing destination, a file
-	// stuck on one message, a handoff that cannot complete).
-	expvar.Publish("backlog_oldest_seconds", expvar.Func(func() any {
-		if f := backlogOldest.Load(); f != nil {
-			return math.Round((*f)().Seconds()*10) / 10
-		}
-		return 0.0
-	}))
+// BacklogStats is one consistent snapshot of the spool backlog.
+type BacklogStats struct {
+	Files               int64
+	Bytes               int64
+	HandoffPending      int64
+	HandoffPendingBytes int64
+	OldestSeconds       float64
+	UnknownTimeFiles    int64
 }
 
-// failedBytes returns the size of the failed/ directory.
-var failedBytes atomic.Pointer[func() int64]
-
-func init() {
-	// failed_bytes: dead letters and quarantined files. Only the operator
-	// removes them, so a value that keeps growing needs a look.
-	expvar.Publish("failed_bytes", expvar.Func(func() any {
-		if f := failedBytes.Load(); f != nil {
-			return (*f)()
-		}
-		return int64(0)
-	}))
+// FailedStats is one snapshot of the failed/ measurement.
+type FailedStats struct {
+	Bytes int64
+	Known bool
+	At    time.Time
 }
 
-// SetFailedBytes installs the source of failed_bytes.
-func SetFailedBytes(f func() int64) { failedBytes.Store(&f) }
+// Metrics is the set of engine series of one instance.
+type Metrics struct {
+	Accepted expvar.Int
+	Rejected expvar.Map
 
-// SetBacklogOldest installs the source of backlog_oldest_seconds.
-func SetBacklogOldest(f func() time.Duration) { backlogOldest.Store(&f) }
+	AckLatencyMicros expvar.Int
+	AckCount         expvar.Int
+	HTTPAckOK        expvar.Int
+
+	FsyncMicros   expvar.Int
+	FsyncCount    expvar.Int
+	BatchMessages expvar.Int
+	BatchCount    expvar.Int
+	FilesRotated  expvar.Int
+	Degraded      expvar.Int
+
+	BacklogFiles            expvar.Int
+	BacklogBytes            expvar.Int
+	HandoffPending          expvar.Int
+	HandoffPendingBytes     expvar.Int
+	BacklogUnknownTimeFiles expvar.Int
+	BacklogOldestSeconds    expvar.Float
+	FailedBytes             expvar.Int
+	FailedSizeKnown         expvar.Int
+
+	Delivered    expvar.Int
+	Retried      expvar.Int
+	DeadLettered expvar.Int
+
+	FilesPostponed expvar.Int
+	StalledLines   expvar.Int
+	GivenUp        expvar.Int
+	// GivenUpEvidence labels the evidence that allowed a give-up: delivery
+	// or probe. GiveUpWithoutEvidence counts rounds that ended with no safe
+	// decision.
+	GivenUpEvidence       expvar.Map
+	GiveUpWithoutEvidence expvar.Int
+
+	BodyReservedBytes expvar.Int
+}
+
+// New returns an empty set of counters.
+func New() *Metrics {
+	m := &Metrics{}
+	m.Rejected.Init()
+	m.GivenUpEvidence.Init()
+	return m
+}
 
 // Reject records a rejected request.
-func Reject(reason string) { Rejected.Add(reason, 1) }
+func (m *Metrics) Reject(reason string) { m.Rejected.Add(reason, 1) }
+
+// SetBacklog publishes one consistent backlog snapshot.
+func (m *Metrics) SetBacklog(s BacklogStats) {
+	m.BacklogFiles.Set(s.Files)
+	m.BacklogBytes.Set(s.Bytes)
+	m.HandoffPending.Set(s.HandoffPending)
+	m.HandoffPendingBytes.Set(s.HandoffPendingBytes)
+	m.BacklogUnknownTimeFiles.Set(s.UnknownTimeFiles)
+	m.BacklogOldestSeconds.Set(s.OldestSeconds)
+}
+
+// SetFailed publishes one failed/ snapshot.
+func (m *Metrics) SetFailed(s FailedStats) {
+	m.FailedBytes.Set(s.Bytes)
+	if s.Known {
+		m.FailedSizeKnown.Set(1)
+	} else {
+		m.FailedSizeKnown.Set(0)
+	}
+}
+
+// Snapshot returns every series of this instance in a stable order.
+func (m *Metrics) Snapshot() []expvar.KeyValue {
+	pairs := []struct {
+		name string
+		val  expvar.Var
+	}{
+		{"accepted", &m.Accepted},
+		{"rejected", &m.Rejected},
+		{"ack_latency_us_sum", &m.AckLatencyMicros},
+		{"ack_count", &m.AckCount},
+		{"http_ack_ok", &m.HTTPAckOK},
+		{"fsync_us_sum", &m.FsyncMicros},
+		{"fsync_count", &m.FsyncCount},
+		{"batch_messages_sum", &m.BatchMessages},
+		{"batch_count", &m.BatchCount},
+		{"files_rotated", &m.FilesRotated},
+		{"degraded", &m.Degraded},
+		{"backlog_files", &m.BacklogFiles},
+		{"backlog_bytes", &m.BacklogBytes},
+		{"handoff_pending", &m.HandoffPending},
+		{"handoff_pending_bytes", &m.HandoffPendingBytes},
+		{"backlog_unknown_time_files", &m.BacklogUnknownTimeFiles},
+		{"backlog_oldest_seconds", &m.BacklogOldestSeconds},
+		{"failed_bytes", &m.FailedBytes},
+		{"failed_size_known", &m.FailedSizeKnown},
+		{"delivered", &m.Delivered},
+		{"retried", &m.Retried},
+		{"dead_lettered", &m.DeadLettered},
+		{"files_postponed", &m.FilesPostponed},
+		{"stalled_lines", &m.StalledLines},
+		{"given_up", &m.GivenUp},
+		{"given_up_evidence", &m.GivenUpEvidence},
+		{"give_up_without_evidence", &m.GiveUpWithoutEvidence},
+		{"body_reserved_bytes", &m.BodyReservedBytes},
+	}
+	out := make([]expvar.KeyValue, 0, len(pairs))
+	for _, p := range pairs {
+		out = append(out, expvar.KeyValue{Key: p.name, Value: p.val})
+	}
+	return out
+}

@@ -13,7 +13,6 @@ linters:
     gosec:
       excludes:
         - G104 # unhandled errors are covered by errcheck
-        - G304 # paths come from our own spool directories
   exclusions:
     rules:
       - path: _test\.go

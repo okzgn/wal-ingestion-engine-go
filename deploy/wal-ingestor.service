@@ -20,6 +20,8 @@ Group=wal-ingestor
 StateDirectory=wal-ingestor
 StateDirectoryMode=0700
 UMask=0077
+# A relative DATA_DIR, if one is set explicitly, is anchored here.
+WorkingDirectory=/var/lib/wal-ingestor
 
 Restart=always
 RestartSec=2

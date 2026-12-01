@@ -2,8 +2,16 @@
 
 BIN := bin/ingestor
 
+# Release identity stamped into the binary (see internal/buildinfo). A plain
+# `go build` inside a checkout already records the VCS tag or commit; these
+# make it explicit and also work where .git is absent (the Docker context).
+VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo devel)
+REVISION  ?= $(shell git rev-parse HEAD 2>/dev/null)
+BUILDINFO := github.com/okzgn/wal-ingestion-engine-go/v3/internal/buildinfo
+LDFLAGS   := -s -w -X $(BUILDINFO).version=$(VERSION) -X $(BUILDINFO).revision=$(REVISION)
+
 build:
-	go build -trimpath -o $(BIN) ./cmd/ingestor
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ingestor
 
 test:
 	go test -count=1 ./...
@@ -48,7 +56,7 @@ loadgen:
 	go build -o bin/loadgen ./tools/loadgen
 
 docker:
-	docker build -t wal-ingestion-engine .
+	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) -t wal-ingestion-engine .
 
 clean:
 	rm -rf bin data ingestions processing failed

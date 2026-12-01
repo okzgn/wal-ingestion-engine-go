@@ -69,6 +69,27 @@ func TestRemoveWithRetry(t *testing.T) {
 	}
 }
 
+func TestRenameNoReplaceRefusesExistingDestination(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "a")
+	dst := filepath.Join(dir, "b")
+	if err := os.WriteFile(src, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNoReplaceWithRetry(src, dst, 2); err == nil {
+		t.Fatal("an existing destination must not be replaced")
+	}
+	if data, _ := os.ReadFile(dst); string(data) != "b" {
+		t.Fatalf("destination changed to %q", data)
+	}
+	if data, _ := os.ReadFile(src); string(data) != "a" {
+		t.Fatalf("source changed to %q", data)
+	}
+}
+
 func TestSyncDir(t *testing.T) {
 	if err := SyncDir(t.TempDir()); err != nil {
 		t.Fatal(err)

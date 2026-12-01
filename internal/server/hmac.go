@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/signature"
 )
 
 // Errors returned by Verifier.Verify.
@@ -15,63 +17,27 @@ var (
 	ErrMissingSignature = errors.New("missing signature")
 	ErrBadSignature     = errors.New("invalid signature")
 	ErrBadTimestamp     = errors.New("missing, malformed or stale timestamp")
+	ErrUnknownScheme    = errors.New("unknown signature scheme")
 )
 
-// Scheme is the way a sender signs its webhooks. Every scheme is HMAC-SHA256
-// with a shared secret; they differ in the headers, in what exactly is signed
-// and in how the digest is written.
-type Scheme string
+// Scheme is kept as an alias for callers of this package; the identifiers and
+// defaults live in internal/signature so config and server cannot drift.
+type Scheme = signature.Scheme
 
 const (
-	// SchemeGeneric: "<header>: sha256=<hex>" (a bare hex digest is accepted
-	// too) over the raw body. With a timestamp header the MAC covers
-	// "<timestamp>.<body>" and the timestamp (unix seconds) must be fresh.
-	SchemeGeneric Scheme = "generic"
-	// SchemeGitHub: "X-Hub-Signature-256: sha256=<hex>" over the raw body.
-	// GitHub sends no timestamp, so there is no replay window.
-	SchemeGitHub Scheme = "github"
-	// SchemeStripe: "Stripe-Signature: t=<unix>,v1=<hex>[,v1=<hex>...]" over
-	// "<t>.<body>". Several v1 values appear while a secret is being rolled;
-	// one valid is enough. The timestamp must be fresh.
-	SchemeStripe Scheme = "stripe"
-	// SchemeSlack: "X-Slack-Signature: v0=<hex>" over "v0:<timestamp>:<body>",
-	// the timestamp coming in X-Slack-Request-Timestamp and having to be fresh.
-	SchemeSlack Scheme = "slack"
+	SchemeGeneric = signature.Generic
+	SchemeGitHub  = signature.GitHub
+	SchemeStripe  = signature.Stripe
+	SchemeSlack   = signature.Slack
 )
 
-// schemeDefaults are the headers each scheme uses unless configured otherwise.
-// usesTimestampHeader tells whether the scheme reads a separate timestamp
-// header at all.
-var schemeDefaults = map[Scheme]struct {
-	signature, timestamp string
-	usesTimestampHeader  bool
-}{
-	SchemeGeneric: {signature: "X-Signature-256", usesTimestampHeader: true}, // timestamp header optional
-	SchemeGitHub:  {signature: "X-Hub-Signature-256"},
-	SchemeStripe:  {signature: "Stripe-Signature"},
-	SchemeSlack:   {signature: "X-Slack-Signature", timestamp: "X-Slack-Request-Timestamp", usesTimestampHeader: true},
-}
-
 // ValidScheme reports whether name is a known signature scheme.
-func ValidScheme(name string) bool {
-	_, ok := schemeDefaults[Scheme(strings.ToLower(name))]
-	return ok
-}
+func ValidScheme(name string) bool { return signature.Valid(name) }
 
 // SchemeHeaders returns the signature and timestamp headers a scheme reads,
 // after applying the configured overrides (empty = the scheme's own).
-func SchemeHeaders(scheme Scheme, signature, timestamp string) (sig, ts string) {
-	d := schemeDefaults[scheme]
-	if signature == "" {
-		signature = d.signature
-	}
-	if !d.usesTimestampHeader {
-		return signature, ""
-	}
-	if timestamp == "" {
-		timestamp = d.timestamp
-	}
-	return signature, timestamp
+func SchemeHeaders(scheme Scheme, signatureHeader, timestamp string) (sig, ts string) {
+	return signature.Headers(scheme, signatureHeader, timestamp)
 }
 
 // Verifier checks webhook signatures.
@@ -90,7 +56,9 @@ func NewVerifier(secret string, useTimestamp bool, tolerance time.Duration) *Ver
 }
 
 // NewSchemeVerifier returns a Verifier for scheme. useTimestamp only matters
-// for the generic scheme, where the timestamp header is optional.
+// for the generic scheme, where the timestamp header is optional. Callers that
+// pass configuration must validate the scheme first; an unknown scheme never
+// falls back to generic here.
 func NewSchemeVerifier(scheme Scheme, secret string, useTimestamp bool, tolerance time.Duration) *Verifier {
 	if tolerance <= 0 {
 		tolerance = 5 * time.Minute
@@ -103,31 +71,31 @@ func NewSchemeVerifier(scheme Scheme, secret string, useTimestamp bool, toleranc
 
 // Verify validates signature (and timestamp, for the schemes that carry it in
 // its own header) against the raw body.
-func (v *Verifier) Verify(signature, timestamp string, body []byte) error {
-	signature = strings.TrimSpace(signature)
-	if signature == "" {
+func (v *Verifier) Verify(signatureHeader, timestamp string, body []byte) error {
+	signatureHeader = strings.TrimSpace(signatureHeader)
+	if signatureHeader == "" {
 		return ErrMissingSignature
 	}
 	switch v.scheme {
 	case SchemeStripe:
-		return v.verifyStripe(signature, body)
+		return v.verifyStripe(signatureHeader, body)
 	case SchemeSlack:
 		ts := strings.TrimSpace(timestamp)
 		if err := v.fresh(ts); err != nil {
 			return err
 		}
-		digest, ok := strings.CutPrefix(signature, "v0=")
+		digest, ok := strings.CutPrefix(signatureHeader, "v0=")
 		if !ok {
 			return ErrBadSignature
 		}
 		return v.match(digest, "v0:"+ts+":", body)
 	case SchemeGitHub:
-		digest, ok := strings.CutPrefix(signature, "sha256=")
+		digest, ok := strings.CutPrefix(signatureHeader, "sha256=")
 		if !ok {
 			return ErrBadSignature
 		}
 		return v.match(digest, "", body)
-	default:
+	case SchemeGeneric:
 		prefix := ""
 		if v.useTime {
 			ts := strings.TrimSpace(timestamp)
@@ -136,7 +104,9 @@ func (v *Verifier) Verify(signature, timestamp string, body []byte) error {
 			}
 			prefix = ts + "."
 		}
-		return v.match(strings.TrimPrefix(signature, "sha256="), prefix, body)
+		return v.match(strings.TrimPrefix(signatureHeader, "sha256="), prefix, body)
+	default:
+		return ErrUnknownScheme
 	}
 }
 
@@ -172,18 +142,24 @@ func (v *Verifier) verifyStripe(header string, body []byte) error {
 	return ErrBadSignature
 }
 
-// fresh checks that ts (unix seconds) is within the tolerance of now, which is
-// what stops a captured request from being replayed later.
+// fresh checks that ts (unix seconds) is within the tolerance of now. It
+// compares integer seconds instead of converting the received value to a
+// time.Time or taking the absolute value of a saturated duration, so an
+// extreme timestamp can never wrap into the accepted window.
 func (v *Verifier) fresh(ts string) error {
-	secs, err := strconv.ParseInt(ts, 10, 64)
+	secs, err := strconv.ParseInt(strings.TrimSpace(ts), 10, 64)
 	if err != nil {
 		return ErrBadTimestamp
 	}
-	skew := v.now().Sub(time.Unix(secs, 0))
-	if skew < 0 {
-		skew = -skew
+	now := v.now()
+	lower, upper := now.Add(-v.tolerance), now.Add(v.tolerance)
+	lo := lower.Unix()
+	if lower.Nanosecond() != 0 {
+		// The exact lower bound lies inside second lo; a timestamp at the
+		// start of that second is already outside.
+		lo++
 	}
-	if skew > v.tolerance {
+	if secs < lo || secs > upper.Unix() {
 		return ErrBadTimestamp
 	}
 	return nil

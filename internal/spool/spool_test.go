@@ -11,8 +11,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -196,6 +199,92 @@ func TestSpool_Quarantine(t *testing.T) {
 	}
 }
 
+func TestSpool_QuarantineRejectsPreexistingDestinationCheckpoint(t *testing.T) {
+	sp := open(t)
+	const name = "quarantine-collision.list"
+	path := write(t, sp.Dirs.Processing, name, "x\n")
+	write(t, sp.Dirs.Failed, name+CheckpointExt, "unrelated checkpoint")
+	if err := sp.Quarantine(path); err == nil {
+		t.Fatal("quarantine claimed an unrelated checkpoint")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("processing file should still be in place: %v", err)
+	}
+	if _, err := os.Stat(path + ".quarantine"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a collision must not leave a marker that claims the destination: %v", err)
+	}
+}
+
+func TestSpool_RecoveryOrdersFilesByFallbackMtime(t *testing.T) {
+	sp := open(t)
+	old := time.Unix(100, 0)
+	recent := old.Add(time.Hour)
+	for name, date := range map[string]time.Time{"z-renamed.list": old, "a-renamed.list": recent} {
+		path := write(t, sp.Dirs.Processing, name, "x\n")
+		if err := os.Chtimes(path, date, date); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sp.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if got := drain(sp.Disp); len(got) != 2 || got[0] != "z-renamed.list" {
+		t.Fatalf("want oldest mtime first, got %v", got)
+	}
+}
+
+func TestSpool_HandoffRetriesDirectoryBarrierAfterRename(t *testing.T) {
+	for _, phase := range []string{"processing", "ingestions"} {
+		t.Run(phase, func(t *testing.T) {
+			allowSync := make(chan struct{})
+			var sourceSynced atomic.Bool
+			sp, err := openWith(t.TempDir(), quiet, Options{}, func(s *Spool) {
+				s.retryMin = time.Millisecond
+				s.retryMax = 5 * time.Millisecond
+				s.syncDir = func(dir string) error {
+					if dir == s.Dirs.Ingestions {
+						sourceSynced.Store(true)
+					}
+					if filepath.Base(dir) == phase {
+						select {
+						case <-allowSync:
+						default:
+							return errors.New("injected directory barrier failure")
+						}
+					}
+					return fsutil.SyncDir(dir)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sp.Close()
+			name := NewName(time.Unix(5, 0), 1, 1)
+			path := write(t, sp.Dirs.Ingestions, name, "x\n")
+			sp.Ready(path)
+			dst := filepath.Join(sp.Dirs.Processing, name)
+			if _, err := os.Stat(dst); err != nil {
+				t.Fatalf("rename should have completed: %v", err)
+			}
+			if stats := sp.BacklogStats(); stats.HandoffPending != 1 || stats.Bytes != 2 {
+				t.Fatalf("failed barrier must keep the file pending and counted: %+v", stats)
+			}
+			if phase == "processing" && sourceSynced.Load() {
+				t.Fatal("source directory was synced before destination publication")
+			}
+			close(allowSync)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if got, ok := sp.Disp.Next(ctx); !ok || got != dst {
+				t.Fatalf("handoff did not resume from the destination: %q, ok=%v", got, ok)
+			}
+			if stats := sp.BacklogStats(); stats.HandoffPending != 0 || stats.Bytes != 2 {
+				t.Fatalf("handoff must not double count or lose the file: %+v", stats)
+			}
+		})
+	}
+}
+
 func TestNewName_SortsChronologicallyAcrossPids(t *testing.T) {
 	var names []string
 	for i, pid := range []int{900000, 5, 77} {
@@ -313,7 +402,7 @@ func TestSpool_ReadyRetriesFailedHandoff(t *testing.T) {
 	var mu sync.Mutex
 	broken := true
 	// Configured before the spool starts: its retry goroutine reads these.
-	sp, err := openWith(t.TempDir(), quiet, func(s *Spool) {
+	sp, err := openWith(t.TempDir(), quiet, Options{}, func(s *Spool) {
 		s.retryMin, s.retryMax = 5*time.Millisecond, 10*time.Millisecond
 		s.rename = func(oldPath, newPath string) error {
 			mu.Lock()
@@ -344,8 +433,11 @@ func TestSpool_ReadyRetriesFailedHandoff(t *testing.T) {
 	if _, err := os.Stat(first); err != nil {
 		t.Fatalf("a stranded file must stay in ingestions/: %v", err)
 	}
-	if sp.Disp.BacklogFiles() != 0 {
-		t.Fatal("nothing can be queued while the move fails")
+	if sp.Disp.BacklogFiles() != 2 {
+		t.Fatalf("pending handoffs must be registered, got %d files", sp.Disp.BacklogFiles())
+	}
+	if st := sp.Disp.Snapshot(); st.HandoffPending != 2 {
+		t.Fatalf("handoff_pending = %d, want 2", st.HandoffPending)
 	}
 
 	mu.Lock()
@@ -363,11 +455,11 @@ func TestSpool_ReadyRetriesFailedHandoff(t *testing.T) {
 	if got[0] != filepath.Base(first) || got[1] != filepath.Base(second) {
 		t.Fatalf("rotation order must be kept, got %v", got)
 	}
-	if n := sp.strandedBytes.Load(); n != 0 {
-		t.Fatalf("stranded bytes must return to 0, got %d", n)
-	}
 	if got := sp.BacklogBytes(); got != 8 {
 		t.Fatalf("the files are now queued and still backlog: got %d, want 8", got)
+	}
+	if st := sp.Disp.Snapshot(); st.HandoffPending != 0 {
+		t.Fatalf("handoff_pending after the move = %d, want 0", st.HandoffPending)
 	}
 }
 
@@ -377,6 +469,115 @@ func TestSpool_ReadyDropsAFileThatIsGone(t *testing.T) {
 	sp.Ready(filepath.Join(sp.Dirs.Ingestions, NewName(time.Unix(1, 0), 1, 1)))
 	if sp.BacklogFiles() != 0 || sp.BacklogBytes() != 0 {
 		t.Fatal("a missing file must not be stranded")
+	}
+}
+
+func TestRecover_DoneDeleteNeverRemovesTheList(t *testing.T) {
+	root := t.TempDir()
+	sp, err := Open(root, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+	list := write(t, sp.Dirs.Processing, "legacy.list", "payload\n")
+	marker := write(t, sp.Dirs.Processing, "legacy.list.done.delete", "")
+	if err := sp.Recover(); err == nil {
+		t.Fatal("a .done.delete marker with the list still present must abort recovery")
+	}
+	if _, err := os.Stat(list); err != nil {
+		t.Fatalf("the list was deleted by a checkpoint marker: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("the marker must be preserved for the operator")
+	}
+}
+
+func TestSpool_FailedBytesDropsAnExternalDelete(t *testing.T) {
+	sp := open(t)
+	path := write(t, sp.Dirs.Failed, "removed.list.bad", "xxxxx")
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the engine reserving a larger size, then the operator removing
+	// the file before a scan sees either event.
+	sp.NoteFailedSize(path, 50)
+	if got := sp.FailedBytes(); got != 50 {
+		t.Fatalf("reserved bytes = %d, want 50", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.FailedBytes(); got != 0 {
+		t.Fatalf("a scan after the delete still counts %d bytes", got)
+	}
+}
+
+func TestSpool_ReservedFailedSizeIsPublishedImmediately(t *testing.T) {
+	sp := open(t)
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(sp.Dirs.Failed, "active.list.bad")
+	release := sp.ReserveFailedSize(path, 40)
+	if got := sp.FailedBytes(); got != 40 {
+		t.Fatalf("reservation = %d, want 40", got)
+	}
+	if err := os.WriteFile(path, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release(5)
+	if got := sp.FailedBytes(); got != 5 {
+		t.Fatalf("after release = %d, want 5", got)
+	}
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.FailedBytes(); got != 5 {
+		t.Fatalf("after scan = %d, want 5", got)
+	}
+}
+
+func TestSpool_RegisterIsVisibleBeforeHandoff(t *testing.T) {
+	sp := open(t)
+	path := filepath.Join(sp.Dirs.Ingestions, NewName(time.Now(), 1, 1))
+	if !sp.Register(path, 42) {
+		t.Fatal("register failed")
+	}
+	if got := sp.BacklogFiles(); got != 1 {
+		t.Fatalf("backlog files = %d, want 1", got)
+	}
+	if got := sp.BacklogBytes(); got != 42 {
+		t.Fatalf("backlog bytes = %d, want 42", got)
+	}
+	if st := sp.Disp.Snapshot(); st.HandoffPending != 1 || st.HandoffPendingBytes != 42 {
+		t.Fatalf("pending = %+v, want one 42-byte file", st)
+	}
+	// A repeated registration is a no-op, not a second charge.
+	if sp.Register(path, 42) {
+		t.Fatal("duplicate registration must be rejected")
+	}
+	if got := sp.BacklogBytes(); got != 42 {
+		t.Fatalf("duplicate charged bytes: %d", got)
+	}
+}
+
+func TestDispatcher_QueueMovesADelayedFileImmediately(t *testing.T) {
+	d := NewDispatcher()
+	if !d.Add("a.list", 1) {
+		t.Fatal("add")
+	}
+	d.Requeue("a.list", time.Hour)
+	if !d.Queue("a.list") {
+		t.Fatal("queue of a delayed file")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, ok := d.Next(ctx)
+	if !ok || got != "a.list" {
+		t.Fatalf("delayed file was lost: %q, %v", got, ok)
 	}
 }
 
@@ -416,25 +617,35 @@ func TestSpool_OldestAge(t *testing.T) {
 // failed/ is measured, so it follows what the operator does to it by hand.
 func TestSpool_FailedBytes(t *testing.T) {
 	sp := open(t)
-	sp.failedEvery = 0 // no cache in this test
 	if got := sp.FailedBytes(); got != 0 {
 		t.Fatalf("empty failed/: %d", got)
 	}
 	bad := write(t, sp.Dirs.Failed, "a.list.bad", "1\tinvalid JSON\tnope\n")
 	write(t, sp.Dirs.Failed, "b.list", "0123456789")
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
 	if got := sp.FailedBytes(); got != 20+10 {
 		t.Fatalf("failed bytes = %d, want 30", got)
 	}
 	if err := os.Remove(bad); err != nil {
 		t.Fatal(err)
 	}
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
 	if got := sp.FailedBytes(); got != 10 {
 		t.Fatalf("after the operator removed a file: %d, want 10", got)
 	}
 
-	sp.failedEvery = time.Hour // cached: the directory is not read on every request
 	write(t, sp.Dirs.Failed, "c.list.bad", "xxxxx")
 	if got := sp.FailedBytes(); got != 10 {
-		t.Fatalf("within the cache window the value must not change, got %d", got)
+		t.Fatalf("within the scan window the value must not change, got %d", got)
+	}
+	if err := sp.RefreshFailed(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.FailedBytes(); got != 15 {
+		t.Fatalf("after a rescan: %d, want 15", got)
 	}
 }

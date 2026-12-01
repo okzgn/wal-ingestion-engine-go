@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs this same pipeline on the tagged commit.
+  workflow_call:
 
 permissions:
   contents: read
@@ -57,9 +59,52 @@ jobs:
       - run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
       - run: govulncheck ./...
 
-  docker:
-    name: docker build
+  goarch386:
+    name: 386 build and boundaries
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go test -count=1 ./internal/config ./internal/server ./internal/wal ./internal/sink
+      - name: arm64 build (a release target)
+        env:
+          GOARCH: arm64
+        run: go build ./...
+
+  systemd:
+    name: systemd unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: docker build -t wal-ingestion-engine .
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: verify unit with the real binary
+        run: |
+          go build -trimpath -o /tmp/wal-ingestor ./cmd/ingestor
+          sudo install -m 0755 /tmp/wal-ingestor /usr/local/bin/wal-ingestor
+          install -m 0644 deploy/wal-ingestor.service /tmp/wal-ingestor.service
+          systemd-analyze verify /tmp/wal-ingestor.service
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_BUILDKIT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: docker build --build-arg VERSION=ci --build-arg REVISION="$GITHUB_SHA" -t wal-ingestion-engine .
+      - name: the image reports its build
+        run: docker run --rm wal-ingestion-engine version | grep -F "ingestor ci (commit ${GITHUB_SHA:0:12}"
+      - name: check /data permissions
+        run: |
+          id=$(docker create wal-ingestion-engine)
+          trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
+          docker export "$id" -o /tmp/wal-image.tar
+          mode=$(tar -tvf /tmp/wal-image.tar | awk '$NF == "data/" {print $1}')
+          test "$mode" = "drwx------"

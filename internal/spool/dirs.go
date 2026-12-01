@@ -9,18 +9,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/walfile"
 )
 
 const (
 	// FileExt is the extension of WAL data files.
-	FileExt = ".list"
+	FileExt = walfile.ListExt
 	// CheckpointExt is the extension of the checkpoint stored next to a data file.
-	CheckpointExt = ".ckpt"
+	CheckpointExt = walfile.CheckpointExt
 	// BadExt is the extension of the per-file dead-letter of rejected lines.
-	BadExt = ".bad"
+	BadExt = walfile.BadExt
+	// GCExt is the reserved name of a data file whose final checkpoint is durable.
+	GCExt = walfile.GCExt
 )
 
 // Dirs are the spool directories.
@@ -41,38 +44,30 @@ func NewDirs(root string) Dirs {
 	}
 }
 
-// Create makes sure all directories exist. They are private to the service
-// user: the files inside hold whatever the webhooks carried.
+// Create makes sure all directories exist and confirms their entries. They are
+// private to the service user: the files inside hold whatever the webhooks
+// carried.
 func (d Dirs) Create() error {
 	for _, dir := range []string{d.Ingestions, d.Processing, d.Failed} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := fsutil.MkdirAllDurable(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
+		}
+		if info, err := os.Stat(dir); err != nil {
+			return fmt.Errorf("verify %s: %w", dir, err)
+		} else if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
 		}
 	}
 	return nil
 }
 
-// NewName builds a WAL file name. The zero-padded UTC timestamp comes first so
-// that lexical order equals chronological order, also across restarts (the pid
-// only disambiguates concurrent files).
+// NewName builds a WAL file name (kept here for callers of the spool package).
 func NewName(now time.Time, seq uint64, pid int) string {
-	return fmt.Sprintf("ingest_%020d_%06d_%d%s", now.UTC().UnixNano(), seq, pid, FileExt)
+	return walfile.NewName(now, seq, pid)
 }
 
-// TimeOf returns when the WAL file called name was created, as encoded by
-// NewName. It reports false for a name that does not follow that format.
+// TimeOf returns when the WAL file called name was created. It reports false
+// for a name that does not follow the v1 or v2 format.
 func TimeOf(name string) (time.Time, bool) {
-	rest, ok := strings.CutPrefix(name, "ingest_")
-	if !ok {
-		return time.Time{}, false
-	}
-	stamp, _, ok := strings.Cut(rest, "_")
-	if !ok {
-		return time.Time{}, false
-	}
-	ns, err := strconv.ParseInt(stamp, 10, 64)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return time.Unix(0, ns), true
+	return walfile.TimeOf(name)
 }

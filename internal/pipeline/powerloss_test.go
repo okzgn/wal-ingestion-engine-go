@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/spool"
-	"github.com/okzgn/wal-ingestion-engine-go/internal/wal"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
 
 // disk models what a power loss leaves behind: for every WAL file, how many

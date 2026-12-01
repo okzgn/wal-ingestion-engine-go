@@ -74,10 +74,10 @@ func TestBody_ChunkedOversizeIs413(t *testing.T) {
 // MAX_CONNECTIONS x MAX_MESSAGE_SIZE bytes could be buffered before a single
 // signature was checked. Bodies are now admitted against a budget first.
 func TestBody_MemoryBudgetSheds503(t *testing.T) {
-	w := &fakeAppender{delay: 400 * time.Millisecond}
+	w := &fakeAppender{admitDelay: 400 * time.Millisecond}
 	s := newServer(t, w, func(c *Config) {
 		c.MaxMessageSize = 1024
-		c.MaxBodyMemory = 1500
+		c.MaxBodyMemory = 2500
 		c.AckTimeout = 2 * time.Second
 	})
 	url := serve(t, s)
@@ -101,7 +101,8 @@ func TestBody_MemoryBudgetSheds503(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// 1000 bytes are reserved; another 1000 would exceed the budget of 1500.
+	// 2000 bytes are reserved for the body and its scratch; another 2000 would
+	// exceed the budget of 2500.
 	resp, err := http.Post(url, "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)

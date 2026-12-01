@@ -282,6 +282,20 @@ func TestWriter_RecoversAfterCommitFailure(t *testing.T) {
 	}
 }
 
+func TestWriter_PreservesAnIndeterminateFirstBatchWhenItCannotTruncate(t *testing.T) {
+	fs := &fakeFS{}
+	w, rec := newTestWriter(t, fs, nil)
+	first := fs.all()[0]
+	first.setSyncErr(errors.New("sync failed"))
+	if err := w.Append(context.Background(), []byte(`{"unknown":1}`)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want an indeterminate storage error, got %v", err)
+	}
+	waitCount(t, rec, 1)
+	if got := first.contents(); got != "{\"unknown\":1}\n" {
+		t.Fatalf("the unconfirmed data must be handed off intact, got %q", got)
+	}
+}
+
 func TestWriter_GroupCommitBatchesConcurrentAppends(t *testing.T) {
 	fs := &fakeFS{}
 	w, _ := newTestWriter(t, fs, nil)
@@ -432,9 +446,9 @@ func TestWriter_AckTimeoutDoesNotBlock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	err := w.Append(ctx, []byte(`{"a":1}`))
-	// Either the commit won the race or the context did; both are valid, but
-	// a timeout must be reported as ErrAckTimeout.
-	if err != nil && !errors.Is(err, ErrAckTimeout) {
+	// Either the commit won the race or the deadline did; both are valid, but
+	// a deadline before admission is a distinct, non-durable result.
+	if err != nil && !errors.Is(err, ErrAckTimeout) && !errors.Is(err, ErrAckNotQueued) {
 		t.Fatalf("unexpected error %v", err)
 	}
 }

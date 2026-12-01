@@ -289,10 +289,12 @@ func TestE2E_OriginalRegressions(t *testing.T) {
 	if code, _ := in.post(""); code != 400 {
 		t.Fatalf("empty: %d", code)
 	}
-	// C3: a 3 MB body is refused up front.
+	// C3: a 3 MB body is refused up front. The server closes without reading
+	// the rest, so a client that was already transmitting may see a reset
+	// instead of the status (-1); either way it is never acknowledged.
 	big := `{"id":"big","pad":"` + strings.Repeat("x", 3<<20) + `"}`
-	if code, _ := in.post(big); code != 413 {
-		t.Fatalf("oversize: %d, want 413", code)
+	if code, _ := in.post(big); code != 413 && code != -1 {
+		t.Fatalf("oversize: %d, want 413 or a closed connection", code)
 	}
 	waitFor(t, "multiline message", 10*time.Second, func() bool { return ds.delivered("multi") == 1 })
 

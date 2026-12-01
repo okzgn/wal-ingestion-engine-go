@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/okzgn/wal-ingestion-engine-go/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
 
 // A message the destination keeps failing on with a transient error (a 500,

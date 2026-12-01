@@ -32,7 +32,7 @@ When you receive large volumes of third-party webhooks:
 | **Deduplication** | Every delivery carries `X-Delivery-Id: <file>:<line>`, which names one stored message and is identical on every attempt; by default it is also the `Idempotency-Key`. It covers the engine's own redeliveries, **not** a sender that delivers the same event twice (after a timeout or a `503` it retries, and the retry is a new message). For that, point `SINK_KEY_JSON_POINTER` at the sender's event id: see [Deduplicating](#deduplicating). |
 | **Ordering** | **None by default.** Files are processed in parallel (`WORKERS`) and so are the messages of a file (`SINK_CONCURRENCY`). With `WORKERS=1` and `SINK_CONCURRENCY=1` messages are delivered in arrival order while the backend is healthy; a postponed file is retried later, behind newer ones. |
 | **No silent loss** | Invalid, oversized or torn lines are never dropped silently: they go **whole** to `failed/<file>.bad`, and a file is deleted only once its dead letters are fsynced and every line it holds is accounted for; if `failed/` cannot be written the file is kept and retried. After a crash or a postponed file, dead letters since the last checkpoint can appear twice: deduplicate on the line number. |
-| **Giving up** | Only on evidence. A message the backend rejects with a permanent status is dead-lettered at once. One it keeps failing on with a transient error is dead-lettered after it has stalled its file `MAX_LINE_ATTEMPTS` times **and** the backend accepted another message in the same attempt. A backend that is down never dead-letters anything, however long it lasts. |
+| **Giving up** | Only on fresh evidence. A message the backend rejects with a permanent status is dead-lettered at once. One it keeps failing on with a transient error is dead-lettered after it has stalled its file `MAX_LINE_ATTEMPTS` times **and** a real later delivery succeeds after that failure, or a configured same-origin `SINK_PROBE_URL` confirms availability. Earlier successes, other files and the blocked line itself are not evidence. A backend that is down never dead-letters anything, however long it lasts. |
 | **Not provided** | Replication (the disk is the single point of failure), TLS (put a reverse proxy in front), exactly-once delivery. Durability is as good as your disk's `fsync`; check that the write cache is not lying. On Windows there is no directory fsync: renames are written through instead (`MOVEFILE_WRITE_THROUGH`). |
 
 ---
@@ -48,7 +48,7 @@ When you receive large volumes of third-party webhooks:
       │  validate · HMAC · compact to      │   413 too large            415 Content-Encoding
       │  one line · admission control      │   429 rate limit           503 not durable / full
       └────────────────┬───────────────────┘
-                       │ Append(): blocks until durable
+                       │ Submit() + Receipt.Wait(): durable ACK
                        ▼
       ┌────────────────────────────────────┐
       │  WAL writer (1 goroutine)          │   group commit: gather whatever is queued,
@@ -79,8 +79,11 @@ When you receive large volumes of third-party webhooks:
 | `processing/*.list` | Rotated files waiting for or being processed by a worker. |
 | `processing/*.list.ckpt` | Checkpoint: how many lines of that file are fully handled. Two checksummed slots, overwritten in place; a torn write can never lose the previous value. |
 | `failed/<file>.bad` | Dead letters, one per line: `<line number>⇥<reason>⇥<payload>`. |
-| `failed/<file>.list` | Files given up on after `MAX_FILE_ATTEMPTS` postponements (off by default). |
-| `spool.lock` | Instance lock: a second process on the same `DATA_DIR` refuses to start. |
+| `failed/<file>.bad.txn` | Versioned journal of an append group; a restart truncates uncommitted records before continuing. |
+| `failed/<file>.list` | Files given up on after `MAX_FILE_ATTEMPTS` consecutive delivery stalls (off by default). |
+| `processing/<file>.list.gc` | Reserved cleanup name; the final checkpoint is already durable and the data is being removed. |
+| `processing/<file>.list.quarantine` | Durable marker of a move to `failed/` in progress (`MAX_FILE_ATTEMPTS`); a restart completes it. |
+| `spool.lock` | Instance lock (`0600`): a second process on the same `DATA_DIR` refuses to start. |
 
 Directories are created `0700` and files `0600`: they hold whatever the webhooks carried.
 
@@ -96,16 +99,23 @@ leftover `ingestions/*.list` into `processing/`, and queues everything in chrono
 | Status | Meaning | Sender should |
 | :---: | :--- | :--- |
 | `200` | Valid JSON, **durably stored**. | Consider it delivered. |
-| `400` | Empty body or not valid JSON. | Fix the request; do not retry as is. |
+| `400` | Empty body, invalid UTF-8, or not valid JSON. | Fix the request; do not retry as is. |
 | `401` | Missing/invalid signature or stale timestamp. | Check the secret and the scheme. |
 | `405` / `404` | Wrong method / path. | Fix the request. |
 | `413` | Body larger than `MAX_MESSAGE_SIZE`, declared or chunked. | Send less. |
 | `415` | `Content-Encoding` present (compression is refused: it would bypass the size limit and break signatures). | Send it uncompressed. |
 | `429` | Per-client rate limit exceeded (behind a reverse proxy set `TRUSTED_PROXIES`, or the client is the proxy). | Back off. |
-| `503` + `Retry-After` | **Not stored**: disk failing, a limit hit (queue, in-flight, body memory, backlog, `failed/`), ack timeout, or shutting down. The `reason` field of the answer says which. | Retry later. |
+| `503` + `Retry-After` | See the table below; the `reason` field says which case. | Retry conservatively. |
+
+A `503 ack_timeout` means the message **may still become durable**: the result is indeterminate, not a
+guaranteed refusal. A deadline that expires before admission is `503 ack_not_queued` and was never
+queued. A `503 unavailable` after a commit started is also indeterminate; retrying is safe because
+delivery is at-least-once.
 
 Pretty-printed JSON is accepted: each message is compacted to a single line before it is stored.
-After a `413` or a `503` that refuses the body, the connection is closed.
+A request with `Expect: 100-continue` gets its `413`/`429`/`503` before the body is read whenever the
+header phase already decides the outcome; otherwise the server closes without draining the rest.
+After a `413`, a preflight `503`, or an unread body, the connection is closed.
 
 ### Verifying signatures
 
@@ -126,6 +136,23 @@ ingestion engine for JSON events, not a general proxy.
 
 ## Getting started
 
+### Install
+
+Each [release](https://github.com/okzgn/wal-ingestion-engine-go/releases) publishes archives for
+Linux (amd64, arm64) and Windows (amd64) with a `SHA256SUMS` file, and a multi-arch image:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS            # verify the archive you downloaded
+docker pull ghcr.io/okzgn/wal-ingestion-engine-go:3      # or :3.0, :3.0.0
+go install github.com/okzgn/wal-ingestion-engine-go/v3/cmd/ingestor@latest
+ingestor version                                         # ingestor v3.0.0 (commit ...) go1.26.11 linux/amd64
+```
+
+macOS builds work for development, but releases do not target it: its `fsync` does not flush the
+drive cache, so the durability guarantee would not hold.
+
+### From source
+
 Requires **Go 1.26.11+** (`go.mod` pins the minimum: earlier 1.26 patch releases carry known
 standard-library vulnerabilities; `GOTOOLCHAIN=auto` fetches it).
 
@@ -133,6 +160,7 @@ standard-library vulnerabilities; `GOTOOLCHAIN=auto` fetches it).
 git clone https://github.com/okzgn/wal-ingestion-engine-go.git
 cd wal-ingestion-engine-go
 go run ./cmd/ingestor            # listens on :8080, data in ./data
+make build                       # bin/ingestor, with the version stamped in
 ```
 
 ```bash
@@ -158,20 +186,39 @@ Health and metrics (admin listener, localhost only by default):
 ```bash
 curl localhost:9090/healthz      # process is alive
 curl localhost:9090/readyz       # 503 if the WAL is degraded or the backlog is full
-curl localhost:9090/debug/vars   # accepted, rejected{reason}, fsync_*, batch_*, backlog_*, delivered, retried, dead_lettered, degraded, ...
+curl localhost:9090/debug/vars   # accepted, rejected{reason}, fsync_*, batch_*, backlog_*, delivered, retried, dead_lettered, degraded, build, ...
 ```
+
+`build` in `/debug/vars` (and the `starting` log line) names the running version, commit, Go
+version and platform, the same as `ingestor version`.
+
+The binary can probe itself without curl or a shell (useful in distroless):
+
+```bash
+ingestor healthcheck                       # ADMIN_ADDR or 127.0.0.1:9090
+ingestor healthcheck -admin-addr 127.0.0.1:9090
+ingestor healthcheck -ready                # /readyz instead of /healthz
+```
+
+The flag wins over the environment. An omitted host tries IPv4 and then IPv6 within the same
+3-second budget; explicit addresses keep their host. Redirects and environment proxies are never
+followed. Exit codes: `0` healthy, `1` unreachable/non-200/disabled, `2` bad usage or address.
 
 What to alert on:
 
 | Metric | Meaning |
 | :--- | :--- |
-| `backlog_oldest_seconds` | Age of the oldest message still waiting. **The one number to watch**: it grows whatever the reason (slow or failing backend, a file stuck on one message, a handoff that cannot complete). |
+| `backlog_oldest_seconds` | Age of the oldest indexed message still waiting. **The one number to watch**: it grows whatever the reason (slow or failing backend, a file stuck on one message, a handoff that cannot complete). |
 | `degraded` | `1` while the WAL cannot write: every request is getting `503`. |
 | `files_postponed` | Climbs while the backend keeps failing. |
 | `stalled_lines` | Files currently stuck on one message. |
-| `given_up` | Messages dead-lettered by `MAX_LINE_ATTEMPTS`: look at `failed/`. |
-| `failed_bytes` | Size of `failed/`. Nothing empties it but you. |
-| `handoff_pending` | Rotated files that cannot be moved to `processing/` yet: check the data directory. |
+| `given_up` / `given_up_evidence` | Messages dead-lettered by `MAX_LINE_ATTEMPTS`, split by the evidence (`delivery` or `probe`). |
+| `give_up_without_evidence` | Eligible rounds that ended without a safe decision. |
+| `failed_bytes` / `failed_size_known` / `failed_scan_age_seconds` | Size of `failed/`, whether the last measurement is fresh, and how old the last complete scan is (`-1` before the first one). |
+| `handoff_pending` / `handoff_pending_bytes` | Rotated files whose move is registered but not confirmed. |
+| `backlog_unknown_time_files` | Counted files whose name gave no verifiable date. |
+| `body_reserved_bytes` | Request-body and compaction memory currently reserved. |
+| `http_ack_ok` | `200` responses selected. `accepted` counts messages confirmed in the WAL, which can include one whose client already timed out. |
 
 ---
 
@@ -188,12 +235,12 @@ are rejected at startup with a message naming the setting.
 | `DATA_DIR` | `./data` | Root of `ingestions/`, `processing/`, `failed/`. |
 | `ENDPOINT` | `/webhook` | Webhook path. |
 | `MAX_MESSAGE_SIZE` | `1MiB` | Largest body; also the HTTP body limit (`413`). At most `16MiB`: the largest line the delivery side reads. |
-| `MAX_FILE_SIZE` / `ROTATION_INTERVAL` | `1MiB` / `10s` | Rotate the WAL file at this size, or after this long if non-empty. |
-| `MAX_BATCH_SIZE` / `MAX_BATCH_BYTES` | `256` / `1MiB` | Upper bounds of one group commit. |
+| `MAX_FILE_SIZE` / `ROTATION_INTERVAL` | `1MiB` / `10s` | Rotate the WAL file at this size (checked after a commit, so a file can exceed it by one batch), or after this long if non-empty. |
+| `MAX_BATCH_SIZE` / `MAX_BATCH_BYTES` | `256` / `1048577` | Upper bounds of one group commit. `MAX_BATCH_BYTES` counts bytes on disk including each record's LF, must be at least `MAX_MESSAGE_SIZE + 1`, and is capped at 64 MiB. |
 | `COMMIT_LINGER` | `0s` | Optional extra wait to gather a bigger batch (`0` = commit immediately). |
 | `QUEUE_SIZE` | `4096` | Capacity of the writer queue. |
 | `MAX_INFLIGHT_BYTES` | `64MiB` | `503` above this much data waiting for the disk. |
-| `MAX_BODY_MEMORY` | `256MiB` | `503` above this many bytes of request bodies in memory at once (`0` = no limit). A body is admitted against it before it is read. |
+| `MAX_BODY_MEMORY` | `256MiB` | `503` above this many bytes of raw request bodies plus their compaction scratch (`0` = no limit). Must cover `2*MAX_MESSAGE_SIZE+1`. |
 | `MAX_BACKLOG_BYTES` | `1GiB` | `503` above this much unprocessed data on disk (`0` = no limit). |
 | `MAX_FAILED_BYTES` | `0` | `503` while `failed/` holds more than this (`0` = no limit). |
 | `WORKERS` | `4` | Files processed at the same time. |
@@ -203,13 +250,14 @@ are rejected at startup with a message naming the setting.
 | `SINK_TIMEOUT` | `10s` | Timeout of one delivery request. |
 | `SINK_MAX_ATTEMPTS` | `5` | Attempts per message before the file is postponed. |
 | `SINK_BACKOFF_BASE` / `SINK_BACKOFF_MAX` | `200ms` / `30s` | Per-message retry backoff (exponential, jittered). |
-| `SINK_AUTHORIZATION` | *(empty)* | `Authorization` header sent with every delivery, e.g. `Bearer <token>`. Environment only. |
-| `SINK_HEADERS` | *(empty)* | Extra delivery headers, `Name: value, Name2: value2`. Environment only. |
+| `SINK_AUTHORIZATION` | *(empty)* | `Authorization` header sent with every delivery, e.g. `Bearer <token>`. Environment only; values with HTTP control characters are rejected at startup. |
+| `SINK_HEADERS` | *(empty)* | Extra delivery headers, `Name: value, Name2: value2`. Environment only. `Host`, `Idempotency-Key` and `X-Delivery-Id` are reserved; values must satisfy the HTTP transport rules. |
 | `SINK_PERMANENT_STATUSES` | `400,413,415,422` | Destination statuses that dead-letter a message; every other failure is retried. |
 | `SINK_KEY_JSON_POINTER` | *(empty)* | JSON Pointer (e.g. `/id`) to the sender's own message id; its value becomes the `Idempotency-Key`. Empty = `<file>:<line>`. |
+| `SINK_PROBE_URL` | *(empty)* | Optional same-origin `GET` used as availability evidence before giving up. Must be HTTP(S), same scheme/host/effective port as `SINK_URL`, with no userinfo or fragment. |
 | `FILE_RETRY_BASE` / `FILE_RETRY_MAX` | `1s` / `1m` | Backoff before a postponed file is retried. |
-| `MAX_LINE_ATTEMPTS` | `10` | Dead-letter a message after it has stalled its file this many times in a row while the backend accepts others (`0` = never give up). |
-| `MAX_FILE_ATTEMPTS` | `0` | Move a whole file to `failed/` after it is postponed this many times on the same message (`0` = never). A blunt tool: prefer `MAX_LINE_ATTEMPTS`. |
+| `MAX_LINE_ATTEMPTS` | `10` | Evaluate giving up after the same line has stalled its file this many times in a row; a real later success or a successful probe is required (`0` = never give up). |
+| `MAX_FILE_ATTEMPTS` | `0` | Move a whole file to `failed/` after this many consecutive delivery stalls on the same line (`0` = never). Operational failures use a separate backoff and never consume this counter. |
 | `WEBHOOK_SECRET` | *(empty)* | Enables signature verification. Environment only, so it never shows up in a process list. |
 | `WEBHOOK_SIGNATURE_SCHEME` | `generic` | `generic`, `github`, `stripe` or `slack`: see [Verifying signatures](#verifying-signatures). |
 | `WEBHOOK_SIGNATURE_HEADER` | *(the scheme's)* | Overrides the signature header (`X-Signature-256` for `generic`). |
@@ -223,7 +271,7 @@ are rejected at startup with a message naming the setting.
 | `MAX_CONNECTIONS` | `10000` | Max concurrent HTTP connections. Each costs a few KiB until its body is admitted against `MAX_BODY_MEMORY`. |
 | `SHUTDOWN_TIMEOUT` | `15s` | Grace period at shutdown; the whole sequence fits in it. Give the supervisor a longer stop timeout. |
 | `ADMIN_ADDR` | `127.0.0.1:9090` | Health/metrics listener (`ADMIN_ADDR=` disables it). It has no authentication: keep it on localhost or a trusted network. |
-| `ADMIN_PPROF` | `false` | Expose `/debug/pprof` on the admin listener. |
+| `ADMIN_PPROF` | `false` | Expose `/debug/pprof` on the admin listener. Only on an effective loopback listener; `cmdline` stays 404 and `seconds` is bounded. |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `text` | `debug`/`info`/`warn`/`error`; `text` or `json` (structured, via `log/slog`). |
 
 ---
@@ -242,7 +290,9 @@ type Sink interface {
 * Return an error wrapped in `*sink.PermanentError` when retrying cannot help: the line goes to `failed/<file>.bad` and processing continues.
 * Return any other error for a transient failure: it is retried with backoff; if it persists the file is kept and retried later. **Nothing after the failed message is skipped or deleted.**
 * `key` is `<file>:<line>`, deterministic: use it to deduplicate.
+* `line` is borrowed read-only until `Deliver` returns. Do not retain or modify it; copy it if you must keep it. Respect `ctx` and leave no asynchronous work using the buffer.
 * `Deliver` is called from several goroutines at once (`WORKERS × SINK_CONCURRENCY`): it must be safe for concurrent use.
+* Optional `sink.Preparer` resolves per-line metadata once before the retry loop; optional `sink.Prober` provides same-origin availability evidence. A panic in these methods is an operational error, never a permanent verdict or delivery evidence.
 
 The built-in HTTP sink (`SINK_URL`) does a `POST` with `Content-Type: application/json`, `Idempotency-Key`,
 `X-Delivery-Id`, `SINK_AUTHORIZATION` and `SINK_HEADERS`. `2xx` is success; `400`, `413`, `415` and `422` are permanent
@@ -270,10 +320,11 @@ A message where the pointer finds no string or number keeps the engine key.
 A permanent status (`SINK_PERMANENT_STATUSES`) dead-letters the message at once. A message that makes
 the backend answer `500` or time out every time looks transient, so it is retried, and it used to
 stall its file for ever. Now, after it has stalled the file `MAX_LINE_ATTEMPTS` times in a row (10 by
-default), the next failure dead-letters it with the reason `gave up: ...`, **provided another message
-got through in that same attempt**; if nothing else did, one further line is sent as a probe. So a
-backend that is down, or that rejects everything, never loses a message to `failed/`: there is no
-evidence against any single one. `MAX_LINE_ATTEMPTS=0` restores "never give up".
+default), the next failure is evaluated with **evidence produced after that failure**: one real later
+delivery with its normal id, or, when no later line can serve, a `GET` to `SINK_PROBE_URL` if one is
+configured. Earlier successes, other files and the blocked line itself do not count. So a backend
+that is down, or that rejects everything, never loses a message to `failed/`. Without reliable
+evidence the message stays pending and visible. `MAX_LINE_ATTEMPTS=0` restores "never give up".
 
 ### Replaying dead letters
 
@@ -289,7 +340,12 @@ done
 ## Deployment
 
 **systemd** (`deploy/wal-ingestor.service`): hardened unit with `LimitNOFILE=65535`, `KillSignal=SIGTERM`
-and `TimeoutStopSec=30` (longer than `SHUTDOWN_TIMEOUT`). Keep the secret in `/etc/wal-ingestor/wal-ingestor.env` (`chmod 600`).
+and `TimeoutStopSec=30` (longer than `SHUTDOWN_TIMEOUT`). It sets `StateDirectory=wal-ingestor`,
+`WorkingDirectory=/var/lib/wal-ingestor` and defaults `DATA_DIR` to that absolute path, so the spool is
+never accidentally created under `/` or the build directory. Keep the secret in
+`/etc/wal-ingestor/wal-ingestor.env` (`chmod 600`). `.env.example` leaves `DATA_DIR` commented: a
+relative value is anchored to the unit's state directory, and any other absolute directory needs an
+override that adds it to `ReadWritePaths` and gives the service user ownership.
 
 ```bash
 sudo useradd --system --home-dir /var/lib/wal-ingestor --shell /usr/sbin/nologin wal-ingestor
@@ -298,24 +354,52 @@ sudo cp deploy/wal-ingestor.service /etc/systemd/system/
 sudo systemctl enable --now wal-ingestor
 ```
 
+If an older installation still exports `DATA_DIR=./data` from its environment file, remove that line
+or set the absolute path before upgrading; when an existing spool lives elsewhere, stop the service
+and move it explicitly.
+
 **Docker** (distroless, non-root, built-in `healthcheck` subcommand). Mount a volume on `/data`:
 
 ```bash
-docker build -t wal-ingestion-engine .
-docker run -p 8080:8080 -v wal-data:/data -e SINK_URL=http://host.docker.internal:9000/events wal-ingestion-engine
+docker run -p 8080:8080 -v wal-data:/data -e SINK_URL=http://host.docker.internal:9000/events \
+  ghcr.io/okzgn/wal-ingestion-engine-go:3
+# or build it yourself (make docker stamps the version):
+docker build --build-arg VERSION=v3.0.0 -t wal-ingestion-engine .
+```
+
+In Kubernetes use exec probes, which need no published admin port. `-ready` probes `/readyz`, which
+fails while the WAL is degraded or a backlog limit is reached:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: ingestor
+      image: ghcr.io/okzgn/wal-ingestion-engine-go:3
+      livenessProbe:
+        exec: { command: ["/usr/local/bin/ingestor", "healthcheck"] }
+      readinessProbe:
+        exec: { command: ["/usr/local/bin/ingestor", "healthcheck", "-ready"] }
 ```
 
 Stop it with `docker stop -t 30` (`stop_grace_period: 30s` in Compose, `terminationGracePeriodSeconds: 30` in
-Kubernetes): the default 10 s grace period is shorter than `SHUTDOWN_TIMEOUT`. The image binds the admin listener
-on `0.0.0.0:9090` so orchestrator probes can reach it; it has no authentication, so publish that port only on a
-trusted network.
+Kubernetes): the default 10 s grace period is shorter than `SHUTDOWN_TIMEOUT`. The image keeps the admin
+listener on `127.0.0.1:9090`, so the built-in `healthcheck` (`exec` inside the container) works without
+publishing it. An HTTP probe from outside the container requires an explicit `ADMIN_ADDR` override, a
+published port and a trusted network: the listener has no authentication, and pprof is refused on a
+non-loopback bind. `/data` is created `0700` and owned by uid `65532`; a bind mount must bring its own
+permissions.
 
 ### Graceful shutdown
 
 On `SIGINT`/`SIGTERM` the engine, in this order: stops accepting connections and lets in-flight requests finish
-and get their ACK → commits and closes the WAL → stops the workers, which save their checkpoint. Files not
-finished stay in `processing/` and resume on the next start; the final log line reports how many.
-The whole sequence completes within `SHUTDOWN_TIMEOUT`. A `SIGKILL` is also safe, only less tidy.
+and get their ACK (60% of the budget) → commits and closes the WAL (85%) → stops the workers, which save their
+checkpoint and finish any cleanup. New responses during shutdown carry `Connection: close`; connections still
+active at the HTTP phase deadline are closed. Files not finished stay in `processing/` and resume on the next start; the
+final log line reports how many. The spool lock is released only after the real writers and workers stop, so a
+second instance cannot open the directory while a slow `fsync` or sink call is still running. The whole sequence
+completes within `SHUTDOWN_TIMEOUT`; on timeout the command returns an error and a finalizer keeps the lock until
+the real operation ends. A `SIGKILL` is also safe, only less tidy.
 
 ---
 
@@ -331,14 +415,56 @@ The whole sequence completes within `SHUTDOWN_TIMEOUT`. A `SIGKILL` is also safe
 
 ---
 
+## Upgrading from v2
+
+v3 picks up a v2.x data directory as it is: the `.list`, `.ckpt` and `.bad` formats did not change,
+and nothing is converted. What changed are contracts around it. Check these before upgrading:
+
+1. **Settings that no longer start.** v3 exits with code `2`, naming the setting, when:
+   * `MAX_BATCH_BYTES` is below `MAX_MESSAGE_SIZE + 1`. The usual case is an explicit
+     `MAX_BATCH_BYTES=1MiB` with the default 1 MiB body: remove it (the default is `1048577`) or raise it;
+   * `MAX_BODY_MEMORY` is below `2*MAX_MESSAGE_SIZE + 1`;
+   * `SINK_HEADERS` sets `Host`, or `SINK_AUTHORIZATION`/`SINK_HEADERS` carry control characters.
+2. **Container health probes.** The image keeps the admin listener on `127.0.0.1:9090`. An HTTP probe
+   from outside the container (Kubernetes `httpGet`, a load balancer) stops working: switch to the
+   exec probes `ingestor healthcheck` and `ingestor healthcheck -ready`, or set `ADMIN_ADDR=:9090`
+   explicitly on a trusted network (then `ADMIN_PPROF=true` refuses to start).
+3. **Senders.** `503 ack_timeout` now means *indeterminate*: the message may still have been stored.
+   `503 ack_not_queued` means it never was. Retrying either is safe (delivery is at-least-once and
+   keyed). A refused body is no longer drained, so a client still uploading may see a reset instead of
+   the `413`/`503`.
+4. **Dashboards and alerts.** `accepted` counts messages confirmed in the WAL; use `http_ack_ok` for
+   "`200` responses". New series: `handoff_pending_bytes`, `backlog_unknown_time_files`,
+   `failed_size_known`, `failed_scan_age_seconds`, `given_up_evidence`, `give_up_without_evidence`,
+   `body_reserved_bytes` and `build`.
+5. **Giving up.** `MAX_LINE_ATTEMPTS` needs evidence produced after the failure: set `SINK_PROBE_URL`
+   (same origin as `SINK_URL`) if a stuck message can be the last one of its file.
+   `MAX_FILE_ATTEMPTS` counts only consecutive stalls on the same line.
+6. **Go users.** The module path is `github.com/okzgn/wal-ingestion-engine-go/v3`.
+
+**Procedure.** Stop v2 gracefully (`systemctl stop wal-ingestor`, `docker stop -t 30`), replace the
+binary or image, start v3, and check the `starting` log line (`version=v3.0.0`) and `/readyz`. v3
+recovers what v2 left in `ingestions/` and `processing/`.
+
+**Rolling back to v2.2.** Stop v3 gracefully, then look for names v2.2 does not know:
+
+```bash
+find "$DATA_DIR" -name '*.list.gc' -o -name '*.bad.txn' -o -name '*.list.quarantine'
+```
+
+A `.list.gc` is a delivered file whose removal did not finish, a `.bad.txn` an interrupted dead-letter
+append, a `.quarantine` a file half-moved to `failed/`. If any is listed, start v3 once more: its
+recovery completes them at startup, before it accepts traffic. Stop it again when none remain, then
+start v2.2. Messages accepted by v3 are ordinary `.list` lines and v2.2 delivers them.
+
 ## Migrating from v1
 
-| v1 | v2 |
+| v1 | v2 and later |
 | :--- | :--- |
 | `go run .` (root `ingestor.go`) | `go run ./cmd/ingestor` |
 | Port `80`, constants in the source | `LISTEN_ADDR=:8080` by default; everything is configurable. Use `LISTEN_ADDR=:80` for the old port. |
 | `./ingestions`, `./processing`, `./failed` in the working directory | Under `DATA_DIR` (`./data`). Use `DATA_DIR=.` to keep the old layout. |
-| `*.list.done` text checkpoints | `*.list.ckpt` binary checkpoints. Leftover v1 files are processed anyway (the line format is unchanged); an old checkpoint is ignored, so such a file is reprocessed from its start, which is safe under at-least-once. |
+| `*.list.done` text checkpoints | `*.list.ckpt` binary checkpoints. A `.done` is imported only when every line it claims is valid, terminated JSON inside the delivery limit; otherwise the file is reprocessed from the start so invalid historical lines reach `.bad`. |
 | Backend error → rest of the file deleted | Backend error → file kept, retried with backoff. |
 | Any body accepted with `200` | Invalid JSON `400`, oversized `413`. |
 
@@ -357,7 +483,12 @@ make check         # everything CI runs: fmt, vet, lint, vuln, test
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, vet and the race tests on Linux and Windows, golangci-lint,
-govulncheck and the Docker build on every push and pull request.
+govulncheck, the 386 and arm64 builds, the systemd unit check and the Docker build on every push and
+pull request.
+
+To release, add a `## vX.Y.Z — date` section to `CHANGELOG.md`, then push a tag with that name from
+`main`: `.github/workflows/release.yml` runs the same CI on the tagged commit and publishes the
+archives, `SHA256SUMS` and the image. The tag's major version must match the module path (`/v3`).
 
 The end-to-end tests (`internal/e2e`) build the real binary, point it at a fake backend and `kill -9` it
 mid-load, then check that every acknowledged message reached the backend. A killed process keeps its page

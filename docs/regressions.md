@@ -48,3 +48,17 @@ Findings of the v2.1 review. R9, R10 and R14 were reproduced against the real bi
 
 `TestRunner_RetriesPostponedFilesUntilTheSinkRecovers` failed about once in 40 runs before this
 review: it checked the backlog the instant the file disappeared. It now waits for it.
+
+## Release review (v3.0)
+
+Found while preparing v3.0.0, after the remediation of the v2.2 review (H-01 to H-18).
+Reproduced by the test before being fixed.
+
+| ID | Scenario | Behaviour before | Expected behaviour | Test |
+|---|---|---|---|---|
+| R19 | A message stalls its file `MAX_LINE_ATTEMPTS` times; while the engine looks for evidence, the next line is invalid JSON, invalid UTF-8, torn or oversized, and `failed/` cannot be written | The write error only left an inner `switch`: the invalid line (an oversized one cut to its first 16 MiB) was delivered to the destination as if it were the evidence | The attempt stops; file and checkpoint are kept; nothing invalid reaches the destination | `TestProcessor_EvidenceNeverDeliversAnUnwritableInvalidLine` |
+
+A syntax scan over the code base looked for the same shape (an unlabeled `break` that leaves a
+`switch` or `select` nested in a loop and is not the last statement of its clause). It found only
+these four `case` branches, now gone, and one intended use in the WAL writer, where a second `break`
+right after the `select` leaves the loop.
