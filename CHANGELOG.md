@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.0.1 — 2026-12-02
+
+* Fix the Linux lint failure that blocked the `v3.0.0` GitHub release and container image. The two
+  reviewed Unix filesystem calls have local `G304` justifications for engine-owned spool paths;
+  file creation and directory synchronization behave as before.
+* The release procedure requires a green CI run on the exact commit before pushing the version tag.
+* `v3.0.0` remains available as a Go module at its original tag. Use `v3.0.1` for the packaged
+  release. No changes to the on-disk formats or the v3 configuration, HTTP, or metrics contracts.
+
 ## v3.0.0 — 2026-12-01
 
 The first release after v2.2.0. It closes the eighteen findings of the v2.2.0 review (`H-01` to

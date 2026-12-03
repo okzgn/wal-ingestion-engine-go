@@ -143,9 +143,9 @@ Linux (amd64, arm64) and Windows (amd64) with a `SHA256SUMS` file, and a multi-a
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS            # verify the archive you downloaded
-docker pull ghcr.io/okzgn/wal-ingestion-engine-go:3      # or :3.0, :3.0.0
+docker pull ghcr.io/okzgn/wal-ingestion-engine-go:3      # or :3.0, :3.0.1
 go install github.com/okzgn/wal-ingestion-engine-go/v3/cmd/ingestor@latest
-ingestor version                                         # ingestor v3.0.0 (commit ...) go1.26.11 linux/amd64
+ingestor version                                         # ingestor v3.0.1 (commit ...) go1.26.11 linux/amd64
 ```
 
 macOS builds work for development, but releases do not target it: its `fsync` does not flush the
@@ -364,7 +364,7 @@ and move it explicitly.
 docker run -p 8080:8080 -v wal-data:/data -e SINK_URL=http://host.docker.internal:9000/events \
   ghcr.io/okzgn/wal-ingestion-engine-go:3
 # or build it yourself (make docker stamps the version):
-docker build --build-arg VERSION=v3.0.0 -t wal-ingestion-engine .
+docker build --build-arg VERSION=v3.0.1 -t wal-ingestion-engine .
 ```
 
 In Kubernetes use exec probes, which need no published admin port. `-ready` probes `/readyz`, which
@@ -443,7 +443,7 @@ and nothing is converted. What changed are contracts around it. Check these befo
 6. **Go users.** The module path is `github.com/okzgn/wal-ingestion-engine-go/v3`.
 
 **Procedure.** Stop v2 gracefully (`systemctl stop wal-ingestor`, `docker stop -t 30`), replace the
-binary or image, start v3, and check the `starting` log line (`version=v3.0.0`) and `/readyz`. v3
+binary or image, start v3, and check the `starting` log line for the deployed version and `/readyz`. v3
 recovers what v2 left in `ingestions/` and `processing/`.
 
 **Rolling back to v2.2.** Stop v3 gracefully, then look for names v2.2 does not know:
@@ -486,9 +486,11 @@ CI (`.github/workflows/ci.yml`) runs gofmt, vet and the race tests on Linux and 
 govulncheck, the 386 and arm64 builds, the systemd unit check and the Docker build on every push and
 pull request.
 
-To release, add a `## vX.Y.Z — date` section to `CHANGELOG.md`, then push a tag with that name from
-`main`: `.github/workflows/release.yml` runs the same CI on the tagged commit and publishes the
-archives, `SHA256SUMS` and the image. The tag's major version must match the module path (`/v3`).
+To release, add a `## vX.Y.Z — date` section to `CHANGELOG.md` and wait for CI to pass on that exact
+`main` commit before pushing the tag. `.github/workflows/release.yml` reruns CI on the tagged commit
+and publishes the archives, `SHA256SUMS` and the image. The tag's major version must match the module
+path (`/v3`). Keep published tags immutable: Go module proxies can cache a tag as soon as it is pushed,
+before the release assets are published.
 
 The end-to-end tests (`internal/e2e`) build the real binary, point it at a fake backend and `kill -9` it
 mid-load, then check that every acknowledged message reached the backend. A killed process keeps its page

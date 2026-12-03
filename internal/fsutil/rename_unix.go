@@ -22,7 +22,7 @@ func renameNoReplace(oldPath, newPath string) error {
 
 // createDurable creates a private append-only file and flushes its data.
 func createDurable(path string, perm os.FileMode) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, perm)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, perm) //nolint:gosec // G304: the WAL generates the filename inside the configured spool, independently of request data.
 	if err != nil {
 		return nil, err
 	}
