@@ -518,16 +518,23 @@ func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 	r := &Runner{Spool: sp, Proc: proc, Workers: 1, MaxFileAttempts: 3, RetryBase: time.Millisecond, RetryMax: 2 * time.Millisecond, Logger: quiet}
 
 	path := filepath.Join(sp.Dirs.Processing, "y.list")
-	_ = os.WriteFile(path, []byte("{\"i\":1}\n"), 0o644)
+	if err := os.WriteFile(path, []byte("{\"i\":1}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	sp.Disp.Add(path, 8)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go r.Run(ctx)
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
-	dst := filepath.Join(sp.Dirs.Failed, "y.list")
 	deadline := time.Now().Add(3 * time.Second)
-	for !exists(dst) {
+	// The data file reaches failed/ before the checkpoint moves and the
+	// marker is retired. Backlog completion marks the end of the transition.
+	for sp.BacklogFiles() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("file was never quarantined")
 		}
@@ -535,6 +542,10 @@ func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 	}
 	if exists(path) {
 		t.Fatal("file must have moved out of processing/")
+	}
+	dst := filepath.Join(sp.Dirs.Failed, "y.list")
+	if !exists(dst) || !exists(dst+spool.CheckpointExt) {
+		t.Fatal("quarantine must preserve both the file and checkpoint in failed/")
 	}
 }
 
@@ -703,7 +714,7 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	proc.remove = func(p string) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if p == path && failures > 0 {
+		if p == path+".gc" && failures > 0 {
 			failures--
 			return errors.New("file is held by another process")
 		}
@@ -720,6 +731,10 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for exists(path) || sp.Disp.BacklogFiles() != 0 {
@@ -731,6 +746,9 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	cancel()
 	<-done
 
+	if failures != 0 {
+		t.Fatalf("the cleanup did not exercise all injected failures: %d left", failures)
+	}
 	if got := fs.got(); len(got) != 2 {
 		t.Fatalf("retrying the removal must not redeliver: got %v", got)
 	}
