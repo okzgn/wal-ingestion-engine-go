@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/gofrs/flock v0.13.2
-	github.com/valyala/fasthttp v1.80.0
+	github.com/valyala/fasthttp v1.81.0
 	golang.org/x/sys v0.50.0
 )
 
