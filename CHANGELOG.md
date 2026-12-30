@@ -142,7 +142,7 @@ The first release after v2.2.0. It closes the eighteen findings of the v2.2.0 re
 `H-18`) without changing the on-disk formats, fixes one more delivery bug found while preparing the
 release, and makes every build identifiable. It is a **major** release because HTTP, configuration,
 metric, deployment and module-path contracts changed: read
-[Upgrading from v2](README.md#upgrading-from-v2) before deploying. A v2.x data directory is picked
+[Upgrading from v2](docs/upgrading.md#upgrading-from-v2) before deploying. A v2.x data directory is picked
 up as it is.
 
 ### Breaking changes at a glance
@@ -402,7 +402,7 @@ toolchain, the CI that v2.0.0 announced but did not ship, and a round of operati
 ## v2.0.0
 
 A hardening release. It fixes every way v1 could acknowledge or delete data it had not delivered.
-**Breaking changes:** see "Migrating from v1" in the README (entry point, default port, data
+**Breaking changes:** see [Migrating from v1](docs/upgrading.md#migrating-from-v1) (entry point, default port, data
 directory layout, checkpoint format, Go module path, Go 1.26).
 
 ### Fixed: data loss

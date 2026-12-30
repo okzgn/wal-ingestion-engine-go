@@ -157,7 +157,7 @@ func TestRecover_UndoesUnconfirmedDeadLetters(t *testing.T) {
 	})
 }
 
-// The README lets the operator archive a .bad file while the engine is down. If
+// The documentation lets the operator archive a .bad file while the engine is down. If
 // it had crashed in the middle of an append, the next start used to fail for
 // ever: "has non-zero offset but ... is missing".
 func TestRecover_ArchivedDeadLettersDoNotStopTheStart(t *testing.T) {

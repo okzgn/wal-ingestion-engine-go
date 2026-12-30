@@ -5,7 +5,7 @@
 | Version | Security fixes |
 | :--- | :--- |
 | 3.x | Yes, in the latest 3.x release. |
-| 2.x and earlier | No. Upgrade first (README, "Upgrading from v2"); the data directory is read as it is. |
+| 2.x and earlier | No. [Upgrade](docs/upgrading.md#upgrading-from-v2) first; the data directory is read as it is. |
 
 Only the latest release receives fixes. Upgrade before reporting a problem that an earlier version
 shows, and include the output of `ingestor version`.
@@ -26,7 +26,7 @@ In scope: anything that breaks a documented guarantee (a `200` for a message tha
 an acknowledged message that is lost or silently altered), signature verification bypasses, ways to
 read or write outside `DATA_DIR`, and denial of service that the documented limits should prevent.
 
-Out of scope, by design (see the README):
+Out of scope, by design:
 
 - The admin listener has no authentication. Keep it on localhost or a trusted network.
 - The engine does not terminate TLS. Put a reverse proxy in front of it.

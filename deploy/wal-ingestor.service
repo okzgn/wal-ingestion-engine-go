@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/local/bin/wal-ingestor
 
-# Settings live in environment variables (see README). Keep the secret here,
+# Settings live in environment variables (see docs/configuration.md). Keep the secret here,
 # readable only by root: chmod 600 /etc/wal-ingestor/wal-ingestor.env
 # The file is required: without SINK_URL the engine accepts messages and discards
 # them, so a missing file must not look like a working service.

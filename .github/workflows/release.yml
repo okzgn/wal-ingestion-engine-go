@@ -77,7 +77,7 @@ jobs:
             if [ "$os" = windows ]; then exe=ingestor.exe; fi
             mkdir -p "dist/$name"
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "dist/$name/$exe" ./cmd/ingestor
-            cp LICENSE README.md README.es.md CHANGELOG.md SECURITY.md .env.example "dist/$name/"
+            cp -r LICENSE README.md README.es.md CHANGELOG.md SECURITY.md .env.example docs "dist/$name/"
             if [ "$os" = windows ]; then
               (cd dist && zip -qr "$name.zip" "$name")
             else

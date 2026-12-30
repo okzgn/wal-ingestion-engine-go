@@ -61,7 +61,7 @@ func filesIn(t *testing.T, dir string) map[string]string {
 // When an attempt ends nothing in failed/ is half done. A dead letter behind a
 // message that stalls the file from the start is not confirmed, because there is
 // no progress to save. Its journal used to stay there as long as the stall did,
-// through a clean stop too: archiving the .bad file, as the README allowed, then
+// through a clean stop too: archiving the .bad file, as the documentation allowed, then
 // kept the engine from starting.
 func TestProcessor_NoJournalOutlivesAnAttempt(t *testing.T) {
 	const confirmed = "1\trejected\tpayload\n"
