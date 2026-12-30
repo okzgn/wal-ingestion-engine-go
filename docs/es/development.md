@@ -34,6 +34,8 @@ Necesita [golangci-lint](https://golangci-lint.run/). Lo demás se descarga solo
 | `internal/config` | Los ajustes. |
 | `internal/e2e` | Pruebas con el programa real. |
 | `tools/loadgen` | Generador de carga. |
+| `tools/site` | Hace la [página web](https://okzgn.github.io/wal-ingestion-engine-go/es/) a partir de estos documentos. |
+| `tools/font` | Dibuja la letra de la página web. |
 
 [Cómo funciona](how-it-works.md) explica cómo encajan.
 
@@ -53,6 +55,7 @@ Necesita [golangci-lint](https://golangci-lint.run/). Lo demás se descarga solo
 | `make bench` | Mide cuánto se tarda en guardar en el disco. |
 | `make loadgen` | Compila el generador de carga, `bin/loadgen`. Consulta las [mediciones](../benchmarks.md). |
 | `make docker` | Construye la imagen. |
+| `make site` | Construye la página web y la muestra en `localhost:8000`. |
 | `make clean` | Borra `bin/`. |
 | `make clean-data` | **Borra los mensajes locales**, incluidos los que aún no se han entregado. |
 
@@ -69,6 +72,13 @@ servicio de systemd y la imagen de Docker, y envía un mensaje a través de cada
 ## Documentación
 
 El README y las guías están en inglés y en español (`README.es.md` y `docs/es/`). Cambia los dos a la vez.
+
+La [página web](https://okzgn.github.io/wal-ingestion-engine-go/es/) se hace con esos mismos archivos. Cuando subes un cambio a `main`,
+GitHub la publica, pero solo si todos los enlaces llevan a algún sitio. Para verla antes, ejecuta `make site`.
+
+- Los textos que solo están en la web se encuentran en `tools/site/text/`, un archivo por idioma.
+- El generador conoce el Markdown que usan estos documentos. Si usas otra cosa, te lo dice.
+- Las letras las dibuja `tools/font`. Si las cambias, ejecuta `go run ./tools/font tools/site/assets`.
 
 ## Publicar una versión
 

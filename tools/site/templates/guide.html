@@ -1,0 +1,25 @@
+{{template "head" .}}</head>
+{{template "header" .}}
+{{define "tree"}}
+<h2>{{.T "guides"}}</h2>
+<ul>{{range .Guides}}<li><a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Title}}</a></li>{{end}}</ul>
+<h2>{{.T "project"}}</h2>
+<ul>{{range .Project}}<li><a href="{{.URL}}"{{if .Current}} aria-current="page"{{end}}>{{.Title}}</a></li>{{end}}</ul>
+{{end}}
+<div class="docs">
+  <nav class="tree" aria-label="{{.T "guide.all"}}">{{template "tree" .}}</nav>
+  <details class="tree-small"><summary>{{.T "guide.all"}}</summary><nav aria-label="{{.T "guide.all"}}">{{template "tree" .}}</nav></details>
+  <main id="content" class="prose" data-copy="{{.T "copy"}}" data-copied="{{.T "copied"}}">
+    <h1>{{.Title}}</h1>
+    {{.HTML}}
+    <nav class="next">
+      {{with .Neighbours}}{{with index . 0}}<a href="{{.URL}}" rel="prev"><small>{{$.T "guide.previous"}}</small>{{.Title}}</a>{{else}}<span></span>{{end}}{{with index . 1}}<a href="{{.URL}}" rel="next"><small>{{$.T "guide.next"}}</small>{{.Title}}</a>{{end}}{{end}}
+    </nav>
+    <p class="edit"><a href="{{.Source}}">{{.T "guide.edit"}}</a></p>
+  </main>
+  {{with .Contents}}<nav class="contents" aria-label="{{$.T "guide.contents"}}">
+    <h2>{{$.T "guide.contents"}}</h2>
+    <ul>{{range .}}<li class="level-{{.Level}}"><a href="#{{.ID}}">{{.Title}}</a></li>{{end}}</ul>
+  </nav>{{end}}
+</div>
+{{template "footer" .}}

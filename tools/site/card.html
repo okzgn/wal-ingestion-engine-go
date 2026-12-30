@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- The picture that shows when somebody shares the site: assets/card-en.png and
+     card-es.png. To make them again, photograph this page at 1200x630, as it is
+     and with #es, for example with "chrome --headless --window-size=1200,630
+     --allow-file-access-from-files --screenshot=...". -->
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: Bitacora; font-weight: 400; src: url(assets/bitacora-400.woff); }
+  @font-face { font-family: Bitacora; font-weight: 700; src: url(assets/bitacora-700.woff); }
+  body { margin: 0; width: 1200px; height: 630px; box-sizing: border-box; padding: 64px 72px 0; overflow: hidden; background: #0b0c0e; color: #f2f3f0; font: 400 34px/1.4 Bitacora; }
+  .name { display: flex; align-items: center; gap: 18px; font-weight: 700; font-size: 32px; }
+  h1 { margin: 62px 0 26px; font-size: 118px; line-height: .98; letter-spacing: -.028em; }
+  p { margin: 0; max-width: 960px; color: #a0a6ae; }
+  .tape { position: absolute; left: 72px; right: 72px; bottom: 0; display: grid; grid-template-columns: repeat(16, 1fr); gap: 6px; }
+  i { height: 52px; border: 2px solid #24272b; }
+  i.on { background: #ffd02b; border-color: #ffd02b; }
+  i.done { border-color: #3b3f45; background: #1a1d20; }
+  [lang=es] { display: none; }
+  body.es [lang=en] { display: none; }
+  body.es [lang=es] { display: block; }
+  body.es h1 { margin: 40px 0 20px; font-size: 100px; }
+</style>
+<body>
+<div class="name"><svg viewBox="0 0 24 24" width="44" height="44"><path d="M2 3h20v4H2zM2 10h20v4H2zM2 17h11v4H2z" fill="#f2f3f0"/><path d="M16 17h6v4h-6z" fill="#ffd02b"/></svg>WAL Ingestion Engine</div>
+<h1 lang="en">A 200 means saved.</h1>
+<p lang="en">Receives webhooks, writes them to disk before it answers, and delivers them to your backend.</p>
+<h1 lang="es">Un 200 significa guardado.</h1>
+<p lang="es">Recibe webhooks, los escribe en el disco antes de responder y los entrega a tu backend.</p>
+<div class="tape"></div>
+<script>
+  document.body.classList.toggle('es', location.hash === '#es');
+  for (let n = 0; n < 16; n++) document.querySelector('.tape').append(Object.assign(document.createElement('i'), { className: n < 9 ? 'done' : n < 13 ? 'on' : '' }));
+</script>

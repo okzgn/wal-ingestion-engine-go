@@ -1,4 +1,4 @@
-.PHONY: build test test-short race e2e lint vet fmt fmt-check vuln check bench loadgen docker clean clean-data
+.PHONY: build test test-short race e2e lint vet fmt fmt-check vuln check bench loadgen docker site clean clean-data
 
 BIN := bin/ingestor
 
@@ -61,6 +61,10 @@ loadgen:
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) -t wal-ingestion-engine .
+
+# The website: the same that GitHub publishes, in dist/site.
+site:
+	go run ./tools/site -serve localhost:8000
 
 clean:
 	rm -rf bin

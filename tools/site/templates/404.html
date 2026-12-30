@@ -1,0 +1,9 @@
+{{template "head" .}}</head>
+{{template "header" .}}
+<main id="content" class="lost">
+  <p class="big" aria-hidden="true">404</p>
+  <h1>{{.T "404.title"}}</h1>
+  <p>{{.T "404.text"}}</p>
+  <p lang="es">Esta página no existe. Busca en la documentación o vuelve <a href="{{.Other}}">al principio</a>.</p>
+</main>
+{{template "footer" .}}

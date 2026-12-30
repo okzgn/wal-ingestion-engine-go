@@ -1,0 +1,94 @@
+{{template "head" .}}<script src="{{.To "assets/demo.js"}}" defer></script>
+</head>
+{{template "header" .}}
+<main id="content" class="home" data-copy="{{.T "copy"}}" data-copied="{{.T "copied"}}">
+  <section class="hero">
+    <h1>{{.T "hero.title"}}</h1>
+    <p class="lead">{{.T "hero.lead"}}</p>
+    <p class="actions"><a class="button main" href="#try">{{.T "hero.try"}}</a><a class="button" href="#guides">{{.T "hero.guides"}}</a></p>
+    <p class="note">{{.T "hero.note"}}</p>
+  </section>
+
+  <section class="demo" id="demo" hidden
+    data-down="{{.T "demo.down"}}" data-up="{{.T "demo.up"}}" data-kill="{{.T "demo.kill"}}" data-killed="{{.T "demo.killed"}}"
+    data-play="{{.T "demo.play"}}" data-pause="{{.T "demo.pause"}}" data-noanswer="{{.T "demo.noanswer"}}"
+    data-received="{{.T "demo.received"}}" data-repeated="{{.T "demo.repeated"}}">
+    <div class="demo-head">
+      <div>
+        <h2>{{.T "demo.title"}}</h2>
+        <p>{{.T "demo.about"}}</p>
+      </div>
+      <div class="demo-controls">
+        <button type="button" class="button" data-do="backend">{{.T "demo.down"}}</button>
+        <button type="button" class="button" data-do="kill">{{.T "demo.kill"}}</button>
+        <button type="button" class="button quiet" data-do="play">{{.T "demo.pause"}}</button>
+      </div>
+    </div>
+    <div class="stage">
+      <div class="lane"><h3>{{.T "demo.sender"}}</h3><ol data-in></ol></div>
+      <div class="lane disk"><h3>{{.T "demo.disk"}}</h3><div class="tape" data-tape></div>
+        <p class="legend"><span><i class="saved"></i>{{.T "demo.legend.waiting"}}</span> <span><i class="going"></i>{{.T "demo.legend.going"}}</span> <span><i class="done"></i>{{.T "demo.legend.done"}}</span></p></div>
+      <div class="lane"><h3>{{.T "demo.backend"}} <em data-state hidden>{{.T "demo.isdown"}}</em></h3><ol data-out></ol></div>
+    </div>
+    <dl class="counts">
+      <div><dt>{{.T "demo.count.ok"}}</dt><dd data-n="ok">0</dd></div>
+      <div><dt>{{.T "demo.count.waiting"}}</dt><dd data-n="waiting">0</dd></div>
+      <div><dt>{{.T "demo.count.delivered"}}</dt><dd data-n="delivered">0</dd></div>
+      <div><dt>{{.T "demo.count.repeated"}}</dt><dd data-n="repeated">0</dd></div>
+      <div class="lost-count"><dt>{{.T "demo.count.lost"}}</dt><dd data-n="lost">0</dd></div>
+    </dl>
+  </section>
+
+  <section class="promises">
+    <div class="can">
+      <h2>{{.T "can.title"}}</h2>
+      <dl>
+        <div><dt>{{.T "can.1"}}</dt><dd>{{.T "can.1.text"}}</dd></div>
+        <div><dt>{{.T "can.2"}}</dt><dd>{{.T "can.2.text"}}</dd></div>
+        <div><dt>{{.T "can.3"}}</dt><dd>{{.T "can.3.text"}}</dd></div>
+        <div><dt>{{.T "can.4"}}</dt><dd>{{.T "can.4.text"}}</dd></div>
+      </dl>
+    </div>
+    <div class="cannot">
+      <h2>{{.T "cannot.title"}}</h2>
+      <ul><li>{{.T "cannot.1"}}</li><li>{{.T "cannot.2"}}</li><li>{{.T "cannot.3"}}</li><li>{{.T "cannot.4"}}</li></ul>
+    </div>
+  </section>
+
+  <section class="way">
+    <h2>{{.T "way.title"}}</h2>
+    <ol>
+      <li><code>{{.T "way.1.where"}}</code><h3>{{.T "way.1"}}</h3><p>{{.T "way.1.text"}}</p></li>
+      <li><code>{{.T "way.2.where"}}</code><h3>{{.T "way.2"}}</h3><p>{{.T "way.2.text"}}</p></li>
+      <li><code>{{.T "way.3.where"}}</code><h3>{{.T "way.3"}}</h3><p>{{.T "way.3.text"}}</p></li>
+      <li><code>{{.T "way.4.where"}}</code><h3>{{.T "way.4"}}</h3><p>{{.T "way.4.text"}}</p></li>
+    </ol>
+    <p class="more"><a href="{{.Guide "how-it-works"}}">{{.T "way.more"}}</a></p>
+  </section>
+
+  <section class="try" id="try">
+    <h2>{{.T "try.title"}}</h2>
+    <ol>
+      <li><h3>{{.T "try.1"}}</h3>
+        <div class="pair"><div><h4>{{.T "try.1.a"}}</h4>{{.Code "git clone"}}</div><div><h4>{{.T "try.1.b"}}</h4>{{.Code "docker run"}}</div></div></li>
+      <li><h3>{{.T "try.2"}}</h3><p>{{.T "try.2.text"}}</p>
+        <div class="pair"><div><h4>{{.T "try.2.a"}}</h4>{{.Code "curl"}}</div><div><h4>{{.T "try.2.b"}}</h4>{{.Code "Invoke-RestMethod"}}</div></div></li>
+      <li><h3>{{.T "try.3"}}</h3><p>{{.T "try.3.text"}}</p>{{.Code "-sink-url"}}</li>
+    </ol>
+  </section>
+
+  <section class="with">
+    <h2>{{.T "with.title"}}</h2>
+    <dl>
+      <div><dt>{{.T "with.senders"}}</dt><dd><a href="{{.Guide "webhooks#github"}}">GitHub</a><a href="{{.Guide "webhooks#stripe"}}">Stripe</a><a href="{{.Guide "webhooks#slack"}}">Slack</a><a href="{{.Guide (.Plain "with.own.anchor")}}">{{.T "with.senders.own"}}</a></dd></div>
+      <div><dt>{{.T "with.run"}}</dt><dd><a href="{{.Guide "deployment#docker"}}">Docker</a><a href="{{.Guide "deployment#kubernetes"}}">Kubernetes</a><a href="{{.Guide "deployment#systemd"}}">systemd</a><a href="{{.Guide "deployment"}}">{{.T "with.linux"}}</a></dd></div>
+      <div><dt>{{.T "with.measured"}}</dt><dd class="text">{{.T "with.measured.text"}}</dd></div>
+    </dl>
+  </section>
+
+  <section class="index" id="guides">
+    <h2>{{.T "index.title"}}</h2>
+    <ul>{{range .Guides}}<li><a href="{{.URL}}"><span>{{$.T (printf "index.%s" .Name)}}</span><small>{{.Title}}</small></a></li>{{end}}</ul>
+  </section>
+</main>
+{{template "footer" .}}
