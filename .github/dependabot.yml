@@ -1,7 +1,8 @@
 version: 2
 
 updates:
-  # Go modules (and, through go.mod, the minimum toolchain).
+  # Go modules. The minimum toolchain (the go line of go.mod and the Dockerfile
+  # image) is raised by hand when govulncheck reports it.
   - package-ecosystem: gomod
     directory: /
     schedule:

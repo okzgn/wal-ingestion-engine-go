@@ -34,8 +34,10 @@ Out of scope, by design (see the README):
 
 ## How the project keeps itself current
 
-CI runs `govulncheck` against the pinned minimum Go toolchain and the dependencies on every push,
-the CI actions are pinned to commits, and Dependabot proposes updates for all three weekly.
+CI runs `govulncheck` against the pinned minimum Go toolchain and the dependencies on every push and
+once a week. The CI actions are pinned to commits and the base images to digests. Dependabot proposes
+updates of the modules, the actions and the images weekly; the minimum toolchain in `go.mod` is raised
+by hand when `govulncheck` reports it.
 
 Releases are built by `.github/workflows/release.yml` from the tagged commit, only after the whole CI
 passes on it. The archives come with a `SHA256SUMS` file; the image on `ghcr.io` carries an SBOM and

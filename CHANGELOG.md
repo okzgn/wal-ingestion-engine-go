@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.0.2 — unreleased
+
+A security and correctness patch. No changes to the on-disk formats or the HTTP contract.
+
+### Security
+
+* Go 1.26.12 is the minimum toolchain. 1.26.11 carries five standard-library vulnerabilities reachable
+  from the sink client, `healthcheck` and the admin listener: GO-2026-7037, GO-2026-7039, GO-2026-7049,
+  GO-2026-7051 and GO-2026-7052. The binaries and the image of v3.0.1 were built with it: upgrade.
+* Dependencies upgraded: Fiber v3.8.0, fasthttp v1.83.0 (request trailers are no longer read as headers)
+  and `golang.org/x/net` v0.65.0.
+* Delivery and probe errors quoted the whole `SINK_URL`, or the `Location` of a redirect, in the log and
+  in `failed/*.bad`. A token in the path or the query ended up there. They now name only the scheme and
+  host. An invalid `SINK_URL` is no longer echoed at startup either.
+* `.env` files are excluded from the Docker build context.
+* CI also runs once a week, so a vulnerability published after the last push is noticed.
+
+### Fixed
+
+* A message rejected for good behind one that stalled the file was appended to `failed/<file>.bad` a
+  second time when the file was retried, without any crash involved
+  (`TestProcessor_PostponedFileDeadLettersOnce`).
+* `dead_lettered` counted such a message once per retry, so it kept climbing during an outage. It now
+  counts a message when its record becomes durable.
+* The engine refused to start when `DATA_DIR` was below a directory its user can cross but not read,
+  such as a `0711` home (`TestMkdirAllDurable_UnreadableAncestor`).
+* `WEBHOOK_SIGNATURE_HEADER`, `WEBHOOK_TIMESTAMP_HEADER` and `PROXY_HEADER` are checked at startup. A
+  value that is not a header name used to answer `401` to every webhook, or to rate-limit the proxy
+  instead of the client, with no explanation.
+
+### Changed
+
+* `make clean` removes only the build output. It also deleted `./data`, the default spool, with any
+  message not delivered yet; that is now `make clean-data`.
+* The release workflow publishes the image only after the tag and changelog checks pass.
+* README: every `503` reason, safe handling of `failed/`, a replay command that works for messages of
+  any size and stops on a refusal, and complete systemd steps.
+
 ## v3.0.1 — 2026-12-02
 
 * Fix the Linux lint failure that blocked the `v3.0.0` GitHub release and container image. The two

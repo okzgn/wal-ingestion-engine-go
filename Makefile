@@ -1,4 +1,4 @@
-.PHONY: build test test-short race e2e lint vet fmt fmt-check vuln check bench loadgen docker clean
+.PHONY: build test test-short race e2e lint vet fmt fmt-check vuln check bench loadgen docker clean clean-data
 
 BIN := bin/ingestor
 
@@ -46,7 +46,7 @@ GOVULNCHECK_VERSION := v1.10.0
 vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
-# Everything CI runs.
+# What CI runs, except the race detector and the platform, systemd and Docker jobs.
 check: fmt-check vet lint vuln test
 
 bench:
@@ -59,4 +59,9 @@ docker:
 	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) -t wal-ingestion-engine .
 
 clean:
-	rm -rf bin data ingestions processing failed
+	rm -rf bin
+
+# Deletes the default local spool, including messages that were acknowledged and
+# not delivered yet. Kept apart from clean so that it is never a side effect.
+clean-data:
+	rm -rf data ingestions processing failed spool.lock

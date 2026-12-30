@@ -2,7 +2,11 @@
 
 package fsutil
 
-import "os"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
 
 // SyncDir flushes the directory entry changes (create/rename/remove) of dir
 // to stable storage. Without it a file whose data was fsynced can still
@@ -19,3 +23,6 @@ func SyncDir(dir string) error {
 	}
 	return closeErr
 }
+
+// writable reports whether the process may create entries in dir.
+func writable(dir string) bool { return unix.Access(dir, unix.W_OK) == nil }

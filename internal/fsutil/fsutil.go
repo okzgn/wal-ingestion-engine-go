@@ -127,7 +127,9 @@ func CreateDurable(path string) (*os.File, error) {
 
 // MkdirAllDurable creates every missing directory and confirms each new entry
 // from the deepest pre-existing ancestor. It also verifies that no expected
-// component is an existing non-directory.
+// component is an existing non-directory. An ancestor that the process can
+// neither read nor write is skipped: it cannot be synced, and its entry was
+// created by somebody else.
 func MkdirAllDurable(path string, perm os.FileMode) error {
 	if _, err := missingDirs(path); err != nil {
 		return err
@@ -155,7 +157,7 @@ func MkdirAllDurable(path string, perm os.FileMode) error {
 		if parent == cur {
 			break
 		}
-		if err := SyncDir(parent); err != nil {
+		if err := SyncDir(parent); err != nil && (!os.IsPermission(err) || writable(parent)) {
 			return fmt.Errorf("sync parent of %s: %w", cur, err)
 		}
 		cur = parent

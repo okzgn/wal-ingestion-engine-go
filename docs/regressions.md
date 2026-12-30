@@ -62,3 +62,15 @@ A syntax scan over the code base looked for the same shape (an unlabeled `break`
 `switch` or `select` nested in a loop and is not the last statement of its clause). It found only
 these four `case` branches, now gone, and one intended use in the WAL writer, where a second `break`
 right after the `select` leaves the loop.
+
+## Pre-production review (v3.0.2)
+
+Findings of the v3.0.1 review. Each test failed before the fix.
+
+| ID | Scenario | v3.0.1 behaviour | Expected behaviour | Test |
+|---|---|---|---|---|
+| R20 | A message is rejected for good behind one that stalls the file; the file is postponed and retried | Its dead letter is appended twice, and `dead_lettered` grows on every retry | One record, counted once | `TestProcessor_PostponedFileDeadLettersOnce` |
+| R21 | `SINK_URL` carries a token in the path or query and a delivery fails | The whole URL is logged and stored in `.bad` | Only the scheme and host appear | `TestHTTP_ErrorsDoNotLeakTheURL` |
+| R22 | An invalid `SINK_URL` with a password | Echoed in the startup error | The setting is named, the value is not shown | `TestLoad_InvalidSinkURLIsNotEchoed` |
+| R23 | A header-name setting with a typo (`X-Name:`) | Accepted; it never matches a request | Refused at startup | `TestLoad_InvalidHeaderNamesAreRefused` |
+| R24 | An ancestor of `DATA_DIR` can be crossed but not read (`0711`) | Startup fails | It starts; an entry the engine may have created is still confirmed | `TestMkdirAllDurable_UnreadableAncestor` |

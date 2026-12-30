@@ -8,3 +8,8 @@ failed/
 *.exe
 *.test
 docs/
+# Never send local secrets or build output to the builder.
+.env
+.env.*
+bin/
+dist/

@@ -97,7 +97,9 @@ jobs:
 
   image:
     name: container image
-    needs: ci
+    # After the release job: it checks the tag and the changelog, and a tag that
+    # fails those checks must not move latest.
+    needs: [ci, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read

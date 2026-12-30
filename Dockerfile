@@ -3,7 +3,7 @@
 # It runs on the builder's own platform and cross-compiles for the target, so a
 # multi-arch build (docker buildx build --platform linux/amd64,linux/arm64)
 # needs no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26.11@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS build
 ARG TARGETOS
 ARG TARGETARCH
 # Release identity stamped into the binary (ingestor version, /debug/vars).

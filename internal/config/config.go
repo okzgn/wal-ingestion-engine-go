@@ -318,7 +318,8 @@ func (c *Config) Validate() error {
 		u, err := url.Parse(c.SinkURL)
 		switch {
 		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
-			bad("SINK_URL must be an http(s) URL, got %q", c.SinkURL)
+			// Not echoed: this message is logged and the value may hold a password.
+			bad("SINK_URL must be an http(s) URL with a host")
 		case u.User != nil:
 			bad("SINK_URL must not carry credentials (they would show up in logs); use SINK_AUTHORIZATION")
 		}
@@ -410,6 +411,17 @@ func (c *Config) Validate() error {
 			continue
 		}
 		bad("TRUSTED_PROXIES: %q is neither an IP address nor a CIDR range", p)
+	}
+	// A misspelled name never matches a request header: every webhook would get
+	// 401, or the rate limit would silently key on the proxy.
+	for _, h := range []struct{ env, name string }{
+		{"WEBHOOK_SIGNATURE_HEADER", c.WebhookSignatureHeader},
+		{"WEBHOOK_TIMESTAMP_HEADER", c.WebhookTimestampHeader},
+		{"PROXY_HEADER", c.ProxyHeader},
+	} {
+		if h.name != "" && !validHeaderName(h.name) {
+			bad("%s must be a header name, got %q", h.env, h.name)
+		}
 	}
 	if len(c.TrustedProxies) > 0 && c.ProxyHeader == "" {
 		bad("PROXY_HEADER must not be empty when TRUSTED_PROXIES is set")

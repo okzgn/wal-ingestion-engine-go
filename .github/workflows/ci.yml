@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Vulnerabilities are published without anybody pushing here.
+  schedule:
+    - cron: "17 6 * * 1"
   # The release workflow runs this same pipeline on the tagged commit.
   workflow_call:
 

@@ -7,3 +7,6 @@ package fsutil
 // becomes durable with its first fsync (FlushFileBuffers also flushes the
 // file's metadata on NTFS), and a rename is written through by RenameWithRetry.
 func SyncDir(dir string) error { return nil }
+
+// writable is only consulted when SyncDir fails, which it never does here.
+func writable(string) bool { return true }

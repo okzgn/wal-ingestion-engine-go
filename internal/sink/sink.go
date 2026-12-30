@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -378,7 +379,7 @@ func (h *HTTP) deliver(ctx context.Context, engineKey, ownKey string, line []byt
 	}
 	req.Header.Set("Idempotency-Key", key)
 
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return err
 	}
@@ -390,14 +391,33 @@ func (h *HTTP) deliver(ctx context.Context, engineKey, ownKey string, line []byt
 	case code >= 200 && code < 300:
 		return nil
 	case code >= 300 && code < 400:
-		return fmt.Errorf("destination answered %d redirecting to %q; redirects are not followed because the body would be dropped, fix SINK_URL",
-			code, resp.Header.Get("Location"))
+		target := "an unknown location"
+		if loc, err := resp.Location(); err == nil {
+			target = origin(loc)
+		}
+		return fmt.Errorf("destination answered %d redirecting to %s (path and query omitted); redirects are not followed because the body would be dropped, fix SINK_URL",
+			code, target)
 	case slices.Contains(h.permanent, code):
 		return &PermanentError{Err: fmt.Errorf("destination rejected the message with %d", code)}
 	default:
 		return fmt.Errorf("destination returned %d", code)
 	}
 }
+
+// do sends req. The error of http.Client quotes the whole URL, and many
+// destinations take their token in the path or in the query: delivery errors
+// are logged and stored in failed/*.bad, so only the origin is kept.
+func (h *HTTP) do(req *http.Request) (*http.Response, error) {
+	resp, err := h.client.Do(req)
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return nil, fmt.Errorf("%s %s: %w", req.Method, origin(req.URL), ue.Err)
+	}
+	return resp, err
+}
+
+// origin is the part of a URL that cannot carry a credential.
+func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
 
 // drainResponse discards a bounded amount of the response so a keep-alive
 // connection can be reused. A body known to be larger than the cap, or one
@@ -433,7 +453,7 @@ func (h *HTTP) Probe(ctx context.Context) error {
 	if h.cfg.Authorization != "" {
 		req.Header.Set("Authorization", h.cfg.Authorization)
 	}
-	resp, err := h.client.Do(req)
+	resp, err := h.do(req)
 	if err != nil {
 		return err
 	}

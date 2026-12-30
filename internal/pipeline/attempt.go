@@ -285,7 +285,6 @@ func (a *attempt) deadLetter(n uint64, reason string, payload []byte) error {
 	if err := a.bad.write(n, reason, payload); err != nil {
 		return fmt.Errorf("%w: line %d: %v", errDeadLetters, n, err)
 	}
-	a.p.o.Metrics.DeadLettered.Add(1)
 	return nil
 }
 
@@ -301,7 +300,6 @@ func (a *attempt) deadLetterOversize(n uint64, terminated bool) error {
 	if err := a.bad.writeFrom(n, reason, a.path, a.lr.start, a.lr.size); err != nil {
 		return fmt.Errorf("%w: line %d: %v", errDeadLetters, n, err)
 	}
-	a.p.o.Metrics.DeadLettered.Add(1)
 	return nil
 }
 
@@ -409,10 +407,12 @@ func (a *attempt) save() error {
 	}
 	// bad.sync flushed every record already appended, including decisions
 	// beyond this checkpoint. Remember that so a later failed Save does not
-	// rewrite them (or call the sink again).
+	// rewrite them (or call the sink again). This is also where a dead letter
+	// is counted: a record that is rolled back and written again counts once.
 	for n, delivered := range a.settled {
-		if !delivered {
+		if !delivered && !a.durable[n] {
 			a.durable[n] = true
+			a.p.o.Metrics.DeadLettered.Add(1)
 		}
 	}
 	if err := a.p.saveCheckpoint(a.ck, a.handled); err != nil {
@@ -643,12 +643,15 @@ func (a *attempt) finish(gcPath string) error {
 	return a.p.finishCleanup(gcPath, a.path+spool.CheckpointExt, a.log)
 }
 
-// savePartial saves the progress of an attempt that stops early. When that
-// fails, it keeps in memory what lies beyond the durable checkpoint, releases
-// the files and reports ErrFinalizePending.
+// savePartial saves the progress of an attempt that stops early and keeps in
+// memory what lies beyond the durable checkpoint. It remembers after the save,
+// whatever its result: the save is what makes the dead letters durable, and one
+// remembered as not durable would be appended again by the next attempt. When
+// the save fails it releases the files and reports ErrFinalizePending.
 func (a *attempt) savePartial() error {
-	if err := a.save(); err != nil {
-		a.remember()
+	err := a.save()
+	a.remember()
+	if err != nil {
 		a.release()
 		return fmt.Errorf("%w: %v", ErrFinalizePending, err)
 	}
