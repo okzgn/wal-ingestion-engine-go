@@ -32,8 +32,10 @@ fmt:
 fmt-check:
 	@test -z "$$(gofmt -l .)" || { echo "files need gofmt:"; gofmt -l .; exit 1; }
 
+# Once more as a 32-bit system, where an int holds less.
 vet:
 	go vet ./...
+	GOARCH=386 go vet ./...
 
 # Each system compiles files that the other never sees.
 lint:

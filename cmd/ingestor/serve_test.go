@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,10 +140,23 @@ func (r *received) distinct() int {
 // aborted, and the next start repeated up to WORKERS x SINK_CONCURRENCY.
 func TestServe_GracefulRestartRepeatsNothing(t *testing.T) {
 	got := &received{count: map[string]int{}}
-	backend := httptest.NewServer(got.handler(func(http.ResponseWriter) { time.Sleep(100 * time.Millisecond) }))
+	// After the first ones the backend does not answer until the engine is
+	// stopping, so that some are in flight and others on disk however slow or
+	// fast the machine is.
+	const free = 20
+	stopping := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(stopping) })
+	var requests atomic.Int32
+	backend := httptest.NewServer(got.handler(func(http.ResponseWriter) {
+		if requests.Add(1) > free {
+			<-stopping
+		}
+	}))
 	defer backend.Close()
+	defer answer()
 	settings := map[string]string{
 		"DATA_DIR": t.TempDir(), "SINK_URL": backend.URL, "ROTATION_INTERVAL": "50ms", "MAX_FILE_SIZE": "1KiB",
+		"SINK_TIMEOUT": "1m", // waiting for the test to post everything is not a failure
 	}
 	const messages = 200
 	e := startServe(t, settings)
@@ -151,7 +165,8 @@ func TestServe_GracefulRestartRepeatsNothing(t *testing.T) {
 			t.Fatalf("message %d: %d", i, code)
 		}
 	}
-	waitCond(t, "deliveries in progress", func() bool { return got.distinct() > 20 })
+	waitCond(t, "deliveries in progress", func() bool { return got.distinct() > free })
+	time.AfterFunc(200*time.Millisecond, answer)
 	e.shutdown(t)
 	if got.distinct() == messages {
 		t.Fatal("everything was delivered before the restart: the test proves nothing")

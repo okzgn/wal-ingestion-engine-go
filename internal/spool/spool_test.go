@@ -52,12 +52,26 @@ func handOver(t *testing.T, sp *Spool, path string) {
 	sp.Ready(path, info.Size())
 }
 
-func drain(d *Dispatcher) []string {
-	var out []string
+// next takes a file from the queue, or says that nothing came for a moment. On a
+// busy machine that moment may pass before Next looks: then it tries again.
+func next(d *Dispatcher) (string, bool) {
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		p, ok := d.Next(ctx)
 		cancel()
+		d.mu.Lock()
+		empty := len(d.queue) == 0
+		d.mu.Unlock()
+		if ok || empty {
+			return p, ok
+		}
+	}
+}
+
+func drain(d *Dispatcher) []string {
+	var out []string
+	for {
+		p, ok := next(d)
 		if !ok {
 			return out
 		}
@@ -360,7 +374,7 @@ func TestDispatcher_NextHonoursContext(t *testing.T) {
 		if ok {
 			t.Fatal("Next must report false once cancelled")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("Next did not wake up on cancellation")
 	}
 }
@@ -369,7 +383,7 @@ func TestDispatcher_RequeueKeepsBacklogAndDelays(t *testing.T) {
 	d := NewDispatcher()
 	d.Add("a", 7, time.Time{})
 	p, _ := d.Next(context.Background())
-	d.Requeue(p, 30*time.Millisecond)
+	d.Requeue(p, 200*time.Millisecond)
 	if d.BacklogBytes() != 7 {
 		t.Fatal("a delayed file still counts as backlog")
 	}
@@ -378,7 +392,7 @@ func TestDispatcher_RequeueKeepsBacklogAndDelays(t *testing.T) {
 		t.Fatal("file came back before its delay")
 	}
 	cancel()
-	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if got, ok := d.Next(ctx); !ok || got != "a" {
 		t.Fatalf("requeued file never returned: %q %v", got, ok)
@@ -399,9 +413,7 @@ func TestDispatcher_ConcurrentWorkersGetEachFileOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-				p, ok := d.Next(ctx)
-				cancel()
+				p, ok := next(d)
 				if !ok {
 					return
 				}
@@ -639,7 +651,7 @@ func TestDispatcher_QueueMovesADelayedFileImmediately(t *testing.T) {
 	if !d.Queue("a.list") {
 		t.Fatal("queue of a delayed file")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	got, ok := d.Next(ctx)
 	if !ok || got != "a.list" {

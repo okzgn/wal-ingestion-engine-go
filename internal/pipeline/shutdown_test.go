@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
 
@@ -123,14 +124,18 @@ func TestRunner_ShutdownLetsDeliveriesInFlightFinish(t *testing.T) {
 func TestRunner_ShutdownWhileWaitingForTheLastLines(t *testing.T) {
 	sp, path := runnerEnv(t, 5)
 	s := &heldSink{release: make(chan struct{})}
+	met := metrics.New()
 	r := &Runner{
 		Spool: sp, Workers: 1, Logger: quiet, DrainTimeout: time.Minute,
-		Proc: NewProcessor(Options{Sink: s, FailedDir: sp.Dirs.Failed, Logger: quiet, Concurrency: 8, CheckpointInterval: 50}),
+		Proc: NewProcessor(Options{Sink: s, FailedDir: sp.Dirs.Failed, Logger: quiet, Concurrency: 8, CheckpointInterval: 50, Metrics: met}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	waitTrue(t, "every line in flight", func() bool { return s.started.Load() == 5 })
+	// The early checkpoint has what is known when the stop arrives: the two
+	// answers have to be in by then.
+	waitTrue(t, "the first two answers", func() bool { return met.Delivered.Value() == 2 })
 	cancel()
 	waitTrue(t, "an early checkpoint", func() bool { return checkpointOf(t, path) == 2 })
 	close(s.release)

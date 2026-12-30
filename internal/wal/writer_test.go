@@ -186,7 +186,9 @@ func TestWriter_AppendIsDurableBeforeAck(t *testing.T) {
 // Regression C4: a failing fsync used to be acknowledged with 200.
 func TestWriter_SyncErrorNacksAll(t *testing.T) {
 	fs := &fakeFS{}
-	w, _ := newTestWriter(t, fs, nil)
+	// It must not recover during the test: a message that arrived after that
+	// would go to a new file, and be rightly acknowledged.
+	w, _ := newTestWriter(t, fs, func(c *Config) { c.RetryMin, c.RetryMax = time.Hour, time.Hour })
 	fs.all()[0].setSyncErr(errors.New("disk on fire"))
 
 	const n = 20

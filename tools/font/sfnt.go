@@ -38,7 +38,8 @@ func (t *table) u16(vs ...int) {
 	}
 }
 
-func (t *table) u32(vs ...int) {
+// int64, because an int does not hold every uint32 on a 32-bit system.
+func (t *table) u32(vs ...int64) {
 	for _, v := range vs {
 		t.Write(binary.BigEndian.AppendUint32(nil, uint32(v&0xffffffff))) //nolint:gosec // masked
 	}
@@ -190,7 +191,7 @@ func kerning(shapes []shape, pairs []kern) []byte {
 	var t table
 	t.u16(0, 1, 0, 14+6*n, 1, n, 6*pow, log, 6*(n-pow))
 	for _, e := range es {
-		t.u32(e.key)
+		t.u32(int64(e.key))
 		t.u16(e.by)
 	}
 	return t.Bytes()
@@ -203,7 +204,7 @@ func font(family, style string, weight int, shapes []shape, pairs []kern, licenc
 	all := box{math.MaxInt16, math.MaxInt16, math.MinInt16, math.MinInt16}
 	points, contours, widest, total := 0, 0, 0, 0
 	for _, s := range shapes {
-		loca.u32(glyf.Len())
+		loca.u32(int64(glyf.Len()))
 		glyf.Write(s.outline())
 		n, b := 0, box{}
 		if len(s.contours) > 0 {
@@ -217,7 +218,7 @@ func font(family, style string, weight int, shapes []shape, pairs []kern, licenc
 		widest, total = max(widest, s.advance), total+s.advance
 		hmtx.u16(s.advance, b.x0)
 	}
-	loca.u32(glyf.Len())
+	loca.u32(int64(glyf.Len()))
 
 	bold := 0
 	if weight >= 700 {
@@ -258,14 +259,14 @@ func font(family, style string, weight int, shapes []shape, pairs []kern, licenc
 	}
 }
 
-func checksum(b []byte) int {
+func checksum(b []byte) int64 {
 	var sum uint32
 	for i := 0; i < len(b); i += 4 {
 		var w [4]byte
 		copy(w[:], b[i:])
 		sum += binary.BigEndian.Uint32(w[:])
 	}
-	return int(sum)
+	return int64(sum)
 }
 
 // woff packs the tables as a WOFF file, which is what browsers download.
@@ -287,15 +288,15 @@ func woff(tables map[string][]byte) ([]byte, error) {
 	}
 	dir.u32(0x00010000)
 	dir.u16(len(tags), 16*pow, log, 16*(len(tags)-pow))
-	offset, sum := 12+16*len(tags), 0
+	offset, sum := 12+16*len(tags), int64(0)
 	for _, tag := range tags {
 		b := tables[tag]
 		dir.WriteString(tag)
-		dir.u32(checksum(b), offset, len(b))
+		dir.u32(checksum(b), int64(offset), int64(len(b)))
 		offset += (len(b) + 3) &^ 3
 		sum += checksum(b)
 	}
-	sums := map[string]int{}
+	sums := map[string]int64{}
 	for _, tag := range tags {
 		sums[tag] = checksum(tables[tag])
 	}
@@ -324,14 +325,14 @@ func woff(tables map[string][]byte) ([]byte, error) {
 			packed = b
 		}
 		index.WriteString(tag)
-		index.u32(start+data.Len(), len(packed), len(b), sums[tag])
+		index.u32(int64(start+data.Len()), int64(len(packed)), int64(len(b)), sums[tag])
 		data.Write(packed)
 		data.pad()
 	}
 	out.WriteString("wOFF")
-	out.u32(0x00010000, start+data.Len())
+	out.u32(0x00010000, int64(start+data.Len()))
 	out.u16(len(tags), 0)
-	out.u32(size)
+	out.u32(int64(size))
 	out.u16(1, 0)
 	out.u32(0, 0, 0, 0, 0)
 	out.Write(index.Bytes())

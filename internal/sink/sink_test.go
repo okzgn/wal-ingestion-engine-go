@@ -160,24 +160,26 @@ func TestHTTP_ReplacesASilentlyDroppedHTTP2Connection(t *testing.T) {
 	s := NewHTTP(HTTPConfig{URL: "https://" + addr, Timeout: 500 * time.Millisecond, MaxConns: 4})
 	defer s.CloseIdleConnections()
 	s.client.Transport.(*http.Transport).TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	if err := s.Deliver(context.Background(), "f:1", []byte(`{}`)); err != nil {
-		t.Fatal(err)
+	// Even the first one may need several attempts: on a busy machine the timeout
+	// is short for a TLS handshake. Twenty are still far from that minute.
+	deliver := func(what string) {
+		for attempt := 1; ; attempt++ {
+			err := s.Deliver(context.Background(), "f:1", []byte(`{}`))
+			if err == nil {
+				t.Logf("%s: delivered at attempt %d", what, attempt)
+				return
+			}
+			if attempt == 20 {
+				t.Fatalf("%s: not delivered after %d attempts: %v", what, attempt, err)
+			}
+		}
 	}
+	deliver("new connection")
 	if proto.Load() != 2 {
 		t.Fatalf("the test needs HTTP/2, got HTTP/%d", proto.Load())
 	}
-
 	forget()
-	for attempt := 1; ; attempt++ {
-		err := s.Deliver(context.Background(), "f:2", []byte(`{}`))
-		if err == nil {
-			t.Logf("delivered at attempt %d", attempt)
-			return
-		}
-		if attempt == 10 {
-			t.Fatalf("still using the dead connection after %d attempts: %v", attempt, err)
-		}
-	}
+	deliver("dead connection")
 }
 
 func TestHTTP_RedirectIsNotFollowed(t *testing.T) {
