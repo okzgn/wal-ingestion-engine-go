@@ -171,6 +171,48 @@ dialog .status:empty { display: none; }
 .button:disabled { color: var(--soft) !important; cursor: default; border-color: var(--line); background: var(--sunken); }
 .note { margin-top: 18px; font-size: .9375rem; color: var(--soft); }
 
+/* The title, drawn. Eight messages arrive whenever they want, each one finds the
+   next free place in the log, which is the logo, and its 200 goes back to whoever
+   sent it. They leave at an even pace. CSS only; at rest it is the logo, complete. */
+.hero { display: grid; grid-template: auto auto auto 1fr / minmax(0, 1.65fr) minmax(0, 1fr); align-items: start; }
+.hero > * { grid-column: 1; }
+.hero > h1 { grid-column: 1 / -1; }
+.hero > .flow { grid-column: 2; grid-row: 2 / span 3; align-self: end; width: calc(100% + var(--gap)); aspect-ratio: 500 / 232; content-visibility: auto; stroke: none; stroke-linecap: butt; }
+.flow .wires { stroke: var(--edge); stroke-width: 1; }
+.flow .room { fill: var(--sunken); stroke: var(--line); stroke-width: 1; }
+.flow .log { fill: var(--ink); }
+.flow .senders { fill: var(--paper); stroke: var(--edge); stroke-width: 1; }
+.flow .answer, .flow .told { fill: var(--mark); }
+.flow .told { opacity: 0; }
+.flow :is(.in, .out) { visibility: hidden; stroke: var(--ink); stroke-width: 3; stroke-dasharray: 5 105; stroke-dashoffset: 5; }
+.flow .out { stroke-dasharray: 12 112; stroke-dashoffset: 12; }
+@media (prefers-reduced-motion: no-preference) {
+  .flow { --turn: 12s; --pace: calc(var(--turn) / 8); }
+  .flow g > * { --due: calc(var(--n) * var(--pace) - var(--turn)); animation: var(--turn) linear calc(var(--due) + var(--late)) infinite both; }
+  .flow g > :nth-child(1) { --n: 0; --late: .35s; }
+  .flow g > :nth-child(2) { --n: 1; --late: -.35s; }
+  .flow g > :nth-child(3) { --n: 2; --late: .1s; }
+  .flow g > :nth-child(4) { --n: 3; --late: .45s; }
+  .flow g > :nth-child(5) { --n: 4; --late: -.3s; }
+  .flow g > :nth-child(6) { --n: 5; --late: -.45s; }
+  .flow g > :nth-child(7) { --n: 6; --late: .3s; }
+  .flow g > :nth-child(8) { --n: 7; --late: -.1s; }
+  .flow :is(.in, .out) { visibility: visible; }
+  .flow .told { opacity: 1; }
+  .flow .in > * { animation-name: message; }
+  .flow .told > * { animation-name: told; }
+  .flow .log > * { transform-box: fill-box; transform-origin: 0 0; animation-name: written, kept; animation-delay: calc(var(--due) + var(--late)), calc(var(--due) + .6s); }
+  .flow .out > * { animation-name: delivered; animation-delay: calc(var(--due) + .6s); }
+  /* A stop of 1% is 0.12 s. */
+  @keyframes message { 0% { stroke-dashoffset: 5; animation-timing-function: cubic-bezier(.4, 0, .7, 1); } 10% { stroke: var(--ink); stroke-dashoffset: -100; } 11.5% { stroke: var(--mark); stroke-dashoffset: -100; animation-timing-function: cubic-bezier(.3, 0, .3, 1); } 20%, 100% { stroke: var(--mark); stroke-dashoffset: 5; } }
+  @keyframes written { 0%, 9.6% { scale: 0 1; animation-timing-function: ease-out; } 11.5%, 100% { scale: 1; } }
+  @keyframes kept { 0%, 75% { opacity: 1; } 78%, 100% { opacity: 0; } }
+  @keyframes delivered { 0%, 75% { stroke-dashoffset: 12; } 87.5%, 100% { stroke-dashoffset: -100; } }
+  @keyframes told { 0%, 19% { opacity: 0; } 20% { opacity: 1; } 30%, 100% { opacity: 0; } }
+}
+/* Pausing the simulation or killing the engine stops this too. It goes on where it was. */
+.home:has(.demo:is(.dead, .paused)) .flow * { animation-play-state: paused; }
+
 /* The simulation */
 .home > .demo { padding: 0; background: var(--raised); }
 .demo-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 20px 32px; padding: 34px var(--gap) 28px; }
@@ -345,6 +387,8 @@ td:first-child { min-width: 9.5em; }
   .lane, .lane:first-child { padding: 16px var(--gap); }
   .lane.disk { order: -1; grid-column: 1 / -1; border-left: 0; border-bottom: 1px solid var(--line); }
   .lane ol { height: 135px; }
+  .hero { grid-template: none / minmax(0, 1fr); }
+  .hero > .flow { grid-area: auto; justify-self: end; width: min(100% + var(--gap), 500px); margin: 36px calc(-1 * var(--gap)) 0 0; }
   .home > .promises { grid-template-columns: 1fr; }
   .cannot { border-left: 0; border-top: 1px solid var(--line); }
   .way ol { grid-template-columns: 1fr; margin-top: 34px; }
@@ -402,4 +446,4 @@ td:first-child { min-width: 9.5em; }
   td[data-label]::before { content: attr(data-label) ": "; color: var(--soft); }
   td:empty { display: none; }
 }
-@media print { .top, .tree, .contents, .bottom, .next, .copy, .demo { display: none !important; } }
+@media print { .top, .tree, .contents, .bottom, .next, .copy, .demo, .flow { display: none !important; } }

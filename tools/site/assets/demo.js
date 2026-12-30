@@ -142,6 +142,7 @@
     clearInterval(timer);
     if (on) timer = setInterval(() => { if (!document.hidden && seen) tick(); }, TICK);
     button('play').textContent = on ? text.pause : text.play;
+    demo.classList.toggle('paused', !on); // the drawing of the title stops too
   }
 
   button('backend').addEventListener('click', () => {
