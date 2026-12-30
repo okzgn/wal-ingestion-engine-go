@@ -148,7 +148,7 @@ func TestProcessor_MaxLineAttemptsZeroNeverGivesUp(t *testing.T) {
 // failures on the same line only.
 func TestRunner_FileAttemptsResetOnProgress(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, quiet)
+	sp, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestRunner_FileAttemptsResetOnProgress(t *testing.T) {
 	if err := os.WriteFile(path, []byte(numbered(5)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sp.Disp.Add(path, 40)
+	sp.Disp.Add(path, 40, time.Time{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

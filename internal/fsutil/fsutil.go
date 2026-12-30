@@ -7,8 +7,8 @@
 package fsutil
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -29,25 +29,11 @@ func RemoveWithRetry(path string, attempts int) error {
 	return err
 }
 
-// RenameWithRetry renames oldPath to newPath with the same retry policy as
-// RemoveWithRetry. It replaces an existing destination. On Windows the rename
-// is written through to disk; on Unix the caller makes it durable with
+// RenameNoReplaceWithRetry moves oldPath to newPath with the same retry policy as
+// RemoveWithRetry, but refuses to overwrite an existing destination, so a retry
+// can never replace a name that another phase already published. On Windows the
+// rename is written through to disk; on Unix the caller makes it durable with
 // SyncDir.
-func RenameWithRetry(oldPath, newPath string, attempts int) error {
-	var err error
-	for i := 1; i <= attempts; i++ {
-		err = rename(oldPath, newPath)
-		if err == nil {
-			return nil
-		}
-		time.Sleep(time.Duration(i) * 20 * time.Millisecond)
-	}
-	return err
-}
-
-// RenameNoReplaceWithRetry moves oldPath to newPath but refuses to overwrite an
-// existing destination. Data files and transitions use it so a retry can never
-// replace a name that another phase already published.
 func RenameNoReplaceWithRetry(oldPath, newPath string, attempts int) error {
 	var err error
 	for i := 1; i <= attempts; i++ {
@@ -110,8 +96,9 @@ func RemoveDurable(path string) error {
 	return SyncDir(filepath.Dir(path))
 }
 
-// CreateDurable creates a new empty append-only file readable by the service
-// user only, and does not return before its directory entry is durable.
+// CreateDurable creates a new empty file, to be written from start to end and
+// readable by the service user only. It does not return before its directory
+// entry is durable.
 func CreateDurable(path string) (*os.File, error) {
 	f, err := createDurable(path, 0o600)
 	if err != nil {
@@ -125,24 +112,23 @@ func CreateDurable(path string) (*os.File, error) {
 	return f, nil
 }
 
-// MkdirAllDurable creates every missing directory and confirms each new entry
-// from the deepest pre-existing ancestor. It also verifies that no expected
-// component is an existing non-directory. An ancestor that the process can
-// neither read nor write is skipped: it cannot be synced, and its entry was
-// created by somebody else.
-func MkdirAllDurable(path string, perm os.FileMode) error {
-	if _, err := missingDirs(path); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(path, perm); err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
+// SyncFile makes the contents of a file durable, whoever wrote them.
+func SyncFile(path string) error {
+	f, err := os.OpenFile(path, syncFlag, 0) //nolint:gosec // G304: callers pass spool files, not request-controlled paths.
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", path)
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// MkdirAllDurable creates every missing directory and confirms the entry of
+// each component. An ancestor that cannot be synced is skipped when the process
+// cannot write to it either (one it may not read, or a read-only root file
+// system without directory fsync, such as squashfs): the entry was created by
+// somebody else.
+func MkdirAllDurable(path string, perm os.FileMode) error {
+	if err := os.MkdirAll(path, perm); err != nil {
+		return err
 	}
 	// Confirm every component, not only the ones this call created: a previous
 	// run may have created them and failed before its parent directory barrier.
@@ -157,51 +143,10 @@ func MkdirAllDurable(path string, perm os.FileMode) error {
 		if parent == cur {
 			break
 		}
-		if err := SyncDir(parent); err != nil && (!os.IsPermission(err) || writable(parent)) {
+		if err := SyncDir(parent); err != nil && writable(parent) {
 			return fmt.Errorf("sync parent of %s: %w", cur, err)
 		}
 		cur = parent
-	}
-	return nil
-}
-
-// missingDirs returns the components of path that do not exist, from the
-// deepest existing ancestor downwards.
-func missingDirs(path string) ([]string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	var missing []string
-	for cur := abs; ; cur = filepath.Dir(cur) {
-		info, err := os.Stat(cur)
-		if err == nil {
-			if !info.IsDir() {
-				return nil, fmt.Errorf("%s is not a directory", cur)
-			}
-			break
-		}
-		if !os.IsNotExist(err) {
-			return nil, err
-		}
-		missing = append(missing, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-	}
-	return missing, nil
-}
-
-// WriteFull writes all of p, turning a short write with a nil error into an
-// error. It is used by the dead-letter journal and its records.
-func WriteFull(w io.Writer, p []byte) error {
-	n, err := w.Write(p)
-	if err != nil {
-		return err
-	}
-	if n != len(p) {
-		return io.ErrShortWrite
 	}
 	return nil
 }

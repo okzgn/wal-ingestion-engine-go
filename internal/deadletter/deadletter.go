@@ -1,9 +1,8 @@
-// Package deadletter implements the durable append transaction of a
-// failed/<file>.bad journal. A journal records the whole-file offset at which
-// one group of dead letters started. Until the group is synced and the journal
-// is retired, a restart truncates the dead-letter file back to that offset; a
-// checkpoint can therefore never mark a line handled while its dead letter is
-// only partially appended.
+// Package deadletter makes the appends to failed/<file>.bad durable as a group.
+// A journal records the offset at which the group starts. Until the group is
+// synced and the journal retired, a restart truncates the dead-letter file back
+// to that offset; a checkpoint can therefore never mark a line handled while its
+// dead letter is only partially appended.
 package deadletter
 
 import (
@@ -23,13 +22,10 @@ import (
 // is failed/<file>.list.bad.txn.
 const TxnExt = ".txn"
 
-// maxJournalSize bounds a metadata file that must contain only a header, an
-// offset and a checksum.
-const maxJournalSize = 4 << 10
-
 const header = "wal-ingestion-bad-txn v1"
 
-// MaxJournalBytes bounds a journal's size, including while it is a temporary.
+// MaxJournalBytes is the size of the largest journal: the header, an offset and
+// a checksum, one per line.
 const MaxJournalBytes = len(header) + 19 + 32 + 3
 
 // Journal is a parsed journal.
@@ -37,10 +33,8 @@ type Journal struct {
 	Offset int64
 }
 
-func txnPath(badPath string) string { return badPath + TxnExt }
-
 // TxnPath returns the canonical journal path of a dead-letter file.
-func TxnPath(badPath string) string { return txnPath(badPath) }
+func TxnPath(badPath string) string { return badPath + TxnExt }
 
 func checksum(offset int64) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\n%d", header, offset)))
@@ -50,7 +44,7 @@ func checksum(offset int64) string {
 // Write publishes a journal for offset with its barriers.
 func Write(badPath string, offset int64) error {
 	body := fmt.Sprintf("%s\n%d\n%s\n", header, offset, checksum(offset))
-	if err := fsutil.PublishFile(txnPath(badPath), []byte(body), 0o600); err != nil {
+	if err := fsutil.PublishFile(TxnPath(badPath), []byte(body), 0o600); err != nil {
 		return fmt.Errorf("publish dead-letter journal: %w", err)
 	}
 	return nil
@@ -58,7 +52,7 @@ func Write(badPath string, offset int64) error {
 
 // Read parses and verifies a journal.
 func Read(badPath string) (Journal, error) {
-	path := txnPath(badPath)
+	path := TxnPath(badPath)
 	info, err := os.Lstat(path)
 	if err != nil {
 		return Journal{}, err
@@ -66,7 +60,7 @@ func Read(badPath string) (Journal, error) {
 	if !info.Mode().IsRegular() {
 		return Journal{}, fmt.Errorf("dead-letter journal %s is not a regular file", path)
 	}
-	if info.Size() > maxJournalSize {
+	if info.Size() > int64(MaxJournalBytes) {
 		return Journal{}, fmt.Errorf("dead-letter journal %s is too large (%d bytes)", path, info.Size())
 	}
 	data, err := os.ReadFile(path) //nolint:gosec // G304: path is built from the spool's failed/ directory
@@ -90,142 +84,124 @@ func Read(badPath string) (Journal, error) {
 // Retire removes the journal durably. On Unix the unlink and the directory
 // barrier are the confirmation; on Windows the write-through rename is.
 func Retire(badPath string) error {
-	if err := fsutil.RemoveDurable(txnPath(badPath)); err != nil {
+	if err := fsutil.RemoveDurable(TxnPath(badPath)); err != nil {
 		return fmt.Errorf("retire dead-letter journal: %w", err)
 	}
 	return nil
 }
 
-// Resolve applies an outstanding journal: it validates the recorded offset,
-// truncates the dead-letter file back to it, syncs, and only then retires the
-// journal. listExists tells whether the associated data file is still
-// recoverable; a missing .bad is allowed only for a zero offset in that case.
+// Resolve undoes the group of an outstanding journal: it cuts the dead-letter
+// file back to the recorded offset, syncs, and only then retires the journal. A
+// file that held nothing else is removed. listExists tells whether the data file
+// the records came from is still there; without it they may be the only copy of
+// their messages, so nothing is undone and an error says what to do.
+//
+// Without a dead-letter file there is nothing to undo: it was never created, or
+// somebody archived it while the engine was down.
 func Resolve(badPath string, listExists bool) error {
 	j, err := Read(badPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
-	if !listExists {
-		return fmt.Errorf("dead-letter journal %s has no recoverable source", txnPath(badPath))
-	}
-	info, statErr := os.Lstat(badPath)
+	info, err := os.Lstat(badPath)
 	switch {
-	case statErr == nil:
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("dead-letter file %s is not a regular file", badPath)
-		}
-		if info.Size() < j.Offset {
-			return fmt.Errorf("dead-letter file %s is shorter (%d) than its journal offset %d", badPath, info.Size(), j.Offset)
-		}
-		// Open even when the size already matches: a previous attempt may
-		// have truncated the file and then failed its Sync. Syncing before
-		// retiring the journal is what confirms the truncation.
-		f, err := os.OpenFile(badPath, os.O_RDWR, 0o600) //nolint:gosec // G304: badPath is derived from the spool's failed/ directory, not from a request
-		if err != nil {
-			return fmt.Errorf("open %s for journal recovery: %w", badPath, err)
-		}
-		if j.Offset > 0 {
-			var last [1]byte
-			if _, err := f.ReadAt(last[:], j.Offset-1); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("verify journal offset in %s: %w", badPath, err)
-			}
-			if last[0] != '\n' {
-				_ = f.Close()
-				return fmt.Errorf("journal offset %d in %s is not at a record boundary", j.Offset, badPath)
-			}
-		}
-		if info.Size() > j.Offset {
-			if err := f.Truncate(j.Offset); err != nil {
-				_ = f.Close()
-				return fmt.Errorf("truncate %s to journal offset: %w", badPath, err)
-			}
-		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("sync %s after journal truncation: %w", badPath, err)
-		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("close %s after journal truncation: %w", badPath, err)
-		}
-	case errors.Is(statErr, os.ErrNotExist):
-		if j.Offset != 0 {
-			return fmt.Errorf("dead-letter journal %s has non-zero offset but %s is missing", txnPath(badPath), badPath)
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("stat %s for journal recovery: %w", badPath, err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("dead-letter file %s is not a regular file", badPath)
+	case !listExists:
+		return fmt.Errorf("dead-letter journal %s has no recoverable source: the data file it belongs to is gone, so %s may hold the only copy of its last records; check them, then delete the journal",
+			TxnPath(badPath), badPath)
+	case info.Size() < j.Offset:
+		return fmt.Errorf("dead-letter file %s is shorter (%d) than its journal offset %d", badPath, info.Size(), j.Offset)
+	case j.Offset == 0:
+		if err := fsutil.RemoveDurable(badPath); err != nil {
+			return fmt.Errorf("remove the unconfirmed %s: %w", badPath, err)
 		}
 	default:
-		return fmt.Errorf("stat %s for journal recovery: %w", badPath, statErr)
+		if err := cut(badPath, info.Size(), j.Offset); err != nil {
+			return err
+		}
 	}
 	return Retire(badPath)
 }
 
-// Fragment reports whether an existing dead-letter file ends in a partial
-// record. A fragment written by an older version has no journal to repair it;
-// the engine must preserve it and refuse to append behind it.
-func Fragment(badPath string) (bool, error) {
-	if info, err := os.Lstat(badPath); err == nil {
-		if !info.Mode().IsRegular() {
-			return false, fmt.Errorf("dead-letter file %s is not a regular file", badPath)
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else {
-		return false, err
-	}
-	f, err := os.Open(badPath) //nolint:gosec // G304: badPath is a spool file name built by the engine
+// cut truncates a dead-letter file to a record boundary and confirms it.
+func cut(badPath string, size, offset int64) error {
+	f, err := os.OpenFile(badPath, os.O_RDWR, 0o600) //nolint:gosec // G304: badPath is derived from the spool's failed/ directory, not from a request
 	if err != nil {
-		return false, err
+		return fmt.Errorf("open %s for journal recovery: %w", badPath, err)
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return false, err
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], offset-1); err != nil {
+		return fmt.Errorf("verify journal offset in %s: %w", badPath, err)
 	}
-	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("dead-letter file %s is not a regular file", badPath)
+	if last[0] != '\n' {
+		return fmt.Errorf("journal offset %d in %s is not at a record boundary", offset, badPath)
 	}
-	if info.Size() == 0 {
-		return false, nil
+	if size > offset {
+		if err := f.Truncate(offset); err != nil {
+			return fmt.Errorf("truncate %s to journal offset: %w", badPath, err)
+		}
 	}
-	last := make([]byte, 1)
-	if _, err := f.ReadAt(last, info.Size()-1); err != nil {
-		return false, err
+	// Sync even when the size already matches: a previous attempt may have
+	// truncated the file and then failed here. This is what confirms it.
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync %s after journal truncation: %w", badPath, err)
 	}
-	return last[0] != '\n', nil
+	return nil
 }
 
-// Begin resolves any old journal, rejects a legacy fragment and publishes a new
-// journal at the current end of the dead-letter file. It returns that offset.
-func Begin(badPath string, listExists bool) (int64, error) {
-	if err := Resolve(badPath, listExists); err != nil {
+// Begin resolves any old journal and publishes a new one at the current end of
+// the dead-letter file. It returns that offset. The data file that the records
+// come from must be there.
+func Begin(badPath string) (int64, error) {
+	if err := Resolve(badPath, true); err != nil {
 		return 0, err
 	}
-	frag, err := Fragment(badPath)
+	offset, err := end(badPath)
 	if err != nil {
-		return 0, fmt.Errorf("inspect dead-letter file: %w", err)
-	}
-	if frag {
-		return 0, fmt.Errorf("dead-letter file %s ends in a partial record; archive it before appending", badPath)
-	}
-	var offset int64
-	info, err := os.Lstat(badPath)
-	switch {
-	case err == nil:
-		if !info.Mode().IsRegular() {
-			return 0, fmt.Errorf("dead-letter file %s is not a regular file", badPath)
-		}
-		offset = info.Size()
-	case errors.Is(err, os.ErrNotExist):
-		offset = 0
-	default:
 		return 0, err
 	}
 	if err := Write(badPath, offset); err != nil {
 		return 0, err
 	}
 	return offset, nil
+}
+
+// end returns the size of a dead-letter file, 0 when there is none. A file that
+// ends in a partial record is refused: an older version wrote it, there is no
+// journal to repair it, and nothing may be appended behind it.
+func end(badPath string) (int64, error) {
+	info, err := os.Lstat(badPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("inspect dead-letter file: %w", err)
+	case !info.Mode().IsRegular():
+		return 0, fmt.Errorf("dead-letter file %s is not a regular file", badPath)
+	case info.Size() == 0:
+		return 0, nil
+	}
+	f, err := os.Open(badPath) //nolint:gosec // G304: badPath is a spool file name built by the engine
+	if err != nil {
+		return 0, fmt.Errorf("inspect dead-letter file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return 0, fmt.Errorf("inspect dead-letter file: %w", err)
+	}
+	if last[0] != '\n' {
+		return 0, fmt.Errorf("dead-letter file %s ends in a partial record; archive it before appending", badPath)
+	}
+	return info.Size(), nil
 }
 
 // CopyExactly copies exactly n bytes from src at off. A short copy is an error

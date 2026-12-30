@@ -38,6 +38,10 @@ func TestHealthcheck_FlagPrecedenceAndErrors(t *testing.T) {
 	if code := run([]string{"healthcheck", "-unknown"}, lookup(nil), &buf); code != 2 {
 		t.Fatalf("unknown flag: exit %d", code)
 	}
+	buf.Reset()
+	if code := run([]string{"healthcheck", "-h"}, lookup(nil), &buf); code != 0 || !strings.Contains(buf.String(), "-admin-addr") {
+		t.Fatalf("asking for help is not an error: exit %d (%s)", code, buf.String())
+	}
 }
 
 // -ready probes /readyz, which fails while the engine cannot take traffic even

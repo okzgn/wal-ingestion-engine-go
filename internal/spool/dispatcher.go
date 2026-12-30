@@ -25,9 +25,8 @@ const (
 // identity is the original base name; that never changes when the file moves.
 type fileEntry struct {
 	name    string
-	path    string
 	size    int64
-	created time.Time
+	since   time.Time // when it got its first message
 	hasDate bool
 	state   fileState
 	index   int // position in the oldest heap, -1 when absent
@@ -37,10 +36,10 @@ type dateHeap []*fileEntry
 
 func (h dateHeap) Len() int { return len(h) }
 func (h dateHeap) Less(i, j int) bool {
-	if h[i].created.Equal(h[j].created) {
+	if h[i].since.Equal(h[j].since) {
 		return h[i].name < h[j].name
 	}
-	return h[i].created.Before(h[j].created)
+	return h[i].since.Before(h[j].since)
 }
 func (h dateHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
@@ -64,7 +63,7 @@ func (h *dateHeap) Pop() any {
 
 // Dispatcher is a FIFO of files waiting for a worker plus the single backlog
 // registry of the spool. It never blocks producers, rejects duplicates and
-// updates the backlog counters in O(log N) or O(1), without disk I/O.
+// keeps the backlog in O(log N) or O(1), without disk I/O.
 type Dispatcher struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -73,33 +72,25 @@ type Dispatcher struct {
 	oldest dateHeap
 	timers map[string]*time.Timer
 	closed bool
-	met    *metrics.Metrics
 
-	files        atomic.Int64
-	bytes        atomic.Int64
-	pending      atomic.Int64
-	pendingBytes atomic.Int64
-	unknown      atomic.Int64
+	bytes        atomic.Int64 // of every known file; read without the lock
+	pending      int64        // files whose move to processing/ is not confirmed
+	pendingBytes int64
+	unknown      int64 // files out of the oldest index
 }
 
-// NewDispatcher creates an empty dispatcher with a private metrics set.
-func NewDispatcher() *Dispatcher { return NewDispatcherWithMetrics(nil) }
-
-// NewDispatcherWithMetrics creates an empty dispatcher that publishes into met.
-func NewDispatcherWithMetrics(met *metrics.Metrics) *Dispatcher {
-	if met == nil {
-		met = metrics.New()
-	}
-	d := &Dispatcher{known: map[string]*fileEntry{}, timers: map[string]*time.Timer{}, met: met}
+// NewDispatcher creates an empty dispatcher.
+func NewDispatcher() *Dispatcher {
+	d := &Dispatcher{known: map[string]*fileEntry{}, timers: map[string]*time.Timer{}}
 	d.cond = sync.NewCond(&d.mu)
-	heap.Init(&d.oldest)
 	return d
 }
 
-// RegisterPending records a closed file before any filesystem operation. date
-// is the stat mtime when the name does not encode one; a zero date leaves the
-// file in the backlog but out of the oldest index.
-func (d *Dispatcher) RegisterPending(path string, size int64, date time.Time) bool {
+// RegisterPending records a closed file before any filesystem operation. since
+// is when it got its first message. If that is not known (zero), the date in its
+// name stands in for it: when the file was opened, never later. Without either
+// the file is in the backlog but out of the oldest index.
+func (d *Dispatcher) RegisterPending(path string, size int64, since time.Time) bool {
 	name := filepath.Base(path)
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -109,23 +100,19 @@ func (d *Dispatcher) RegisterPending(path string, size int64, date time.Time) bo
 	if _, dup := d.known[name]; dup {
 		return false
 	}
-	e := &fileEntry{name: name, path: path, size: size, state: statePending, index: -1}
-	if t, ok := walfile.TimeOf(name); ok {
-		e.created, e.hasDate = t, true
-	} else if !date.IsZero() {
-		e.created, e.hasDate = date, true
+	if since.IsZero() {
+		since, _ = walfile.TimeOf(name)
 	}
+	e := &fileEntry{name: name, size: size, since: since, hasDate: !since.IsZero(), state: statePending, index: -1}
 	d.known[name] = e
-	d.files.Add(1)
 	d.bytes.Add(size)
-	d.pending.Add(1)
-	d.pendingBytes.Add(size)
+	d.pending++
+	d.pendingBytes += size
 	if e.hasDate {
 		heap.Push(&d.oldest, e)
 	} else {
-		d.unknown.Add(1)
+		d.unknown++
 	}
-	d.publishLocked()
 	return true
 }
 
@@ -142,13 +129,12 @@ func (d *Dispatcher) Queue(path string) bool {
 	if !ok {
 		return false
 	}
-	e.path = path
 	if e.state == stateQueued || e.state == stateInflight {
 		return true
 	}
 	if e.state == statePending {
-		d.pending.Add(-1)
-		d.pendingBytes.Add(-e.size)
+		d.pending--
+		d.pendingBytes -= e.size
 	}
 	if t := d.timers[name]; t != nil {
 		t.Stop()
@@ -157,7 +143,6 @@ func (d *Dispatcher) Queue(path string) bool {
 	e.state = stateQueued
 	d.queue = append(d.queue, path)
 	d.cond.Signal()
-	d.publishLocked()
 	return true
 }
 
@@ -173,15 +158,11 @@ func (d *Dispatcher) State(path string) (fileState, bool) {
 	return e.state, true
 }
 
-// Add registers and queues a file in one step. It reports false when the file
-// is already known (a duplicate must not be queued twice).
-func (d *Dispatcher) Add(path string, size int64) bool {
-	return d.AddWithDate(path, size, time.Time{})
-}
-
-// AddWithDate is Add with an explicit fallback date for unrecognized names.
-func (d *Dispatcher) AddWithDate(path string, size int64, date time.Time) bool {
-	if !d.RegisterPending(path, size, date) {
+// Add registers and queues, in one step, a file that got its first message at
+// since. It reports false when the file is already known (a duplicate must not
+// be queued twice).
+func (d *Dispatcher) Add(path string, size int64, since time.Time) bool {
+	if !d.RegisterPending(path, size, since) {
 		return false
 	}
 	return d.Queue(path)
@@ -215,7 +196,6 @@ func (d *Dispatcher) Next(ctx context.Context) (string, bool) {
 	}
 	if e, ok := d.known[filepath.Base(path)]; ok {
 		e.state = stateInflight
-		e.path = path
 	}
 	return path, true
 }
@@ -230,23 +210,21 @@ func (d *Dispatcher) Done(path string) {
 		return
 	}
 	delete(d.known, name)
-	d.files.Add(-1)
 	d.bytes.Add(-e.size)
 	if t := d.timers[name]; t != nil {
 		t.Stop()
 		delete(d.timers, name)
 	}
 	if e.state == statePending {
-		d.pending.Add(-1)
-		d.pendingBytes.Add(-e.size)
+		d.pending--
+		d.pendingBytes -= e.size
 	}
 	if e.index >= 0 {
 		heap.Remove(&d.oldest, e.index)
 	}
 	if !e.hasDate {
-		d.unknown.Add(-1)
+		d.unknown--
 	}
-	d.publishLocked()
 }
 
 // Requeue puts an in-flight file back after delay. The file stays in the
@@ -293,35 +271,21 @@ func (d *Dispatcher) Requeue(path string, delay time.Duration) {
 // called on every request, so it does not take the lock.
 func (d *Dispatcher) BacklogBytes() int64 { return d.bytes.Load() }
 
-// BacklogFiles is the number of files not yet fully processed.
-func (d *Dispatcher) BacklogFiles() int { return int(d.files.Load()) }
-
-// Oldest returns the creation time of the oldest file not yet fully
-// processed. Files without a verifiable date are counted but not indexed.
-func (d *Dispatcher) Oldest() (time.Time, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.oldest) == 0 {
-		return time.Time{}, false
-	}
-	return d.oldest[0].created, true
-}
-
-// Snapshot returns one consistent set of backlog values.
+// Snapshot returns one consistent set of backlog values. Files without a
+// verifiable date are counted, but the age of the oldest leaves them out.
 func (d *Dispatcher) Snapshot() metrics.BacklogStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := metrics.BacklogStats{
-		Files:               d.files.Load(),
+		Files:               int64(len(d.known)),
 		Bytes:               d.bytes.Load(),
-		HandoffPending:      d.pending.Load(),
-		HandoffPendingBytes: d.pendingBytes.Load(),
-		UnknownTimeFiles:    d.unknown.Load(),
+		HandoffPending:      d.pending,
+		HandoffPendingBytes: d.pendingBytes,
+		UnknownTimeFiles:    d.unknown,
 	}
 	if len(d.oldest) > 0 {
-		s.OldestSeconds = max(time.Since(d.oldest[0].created).Seconds(), 0)
+		s.OldestSeconds = max(time.Since(d.oldest[0].since).Seconds(), 0)
 	}
-	d.met.SetBacklog(s)
 	return s
 }
 
@@ -336,19 +300,4 @@ func (d *Dispatcher) Close() {
 		delete(d.timers, name)
 	}
 	d.cond.Broadcast()
-}
-
-// publishLocked mirrors the counters into the metrics. Callers hold d.mu.
-func (d *Dispatcher) publishLocked() {
-	s := metrics.BacklogStats{
-		Files:               d.files.Load(),
-		Bytes:               d.bytes.Load(),
-		HandoffPending:      d.pending.Load(),
-		HandoffPendingBytes: d.pendingBytes.Load(),
-		UnknownTimeFiles:    d.unknown.Load(),
-	}
-	if len(d.oldest) > 0 {
-		s.OldestSeconds = max(time.Since(d.oldest[0].created).Seconds(), 0)
-	}
-	d.met.SetBacklog(s)
 }

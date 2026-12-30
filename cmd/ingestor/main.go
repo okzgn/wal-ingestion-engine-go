@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,7 @@ import (
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/admin"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/buildinfo"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/config"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/logutil"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/pipeline"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/server"
@@ -79,6 +82,8 @@ func run(args []string, lookup func(string) (string, bool), stderr io.Writer) in
 		return 2
 	}
 	log := newLogger(cfg, stderr)
+	stdlog.SetFlags(0)
+	stdlog.SetOutput(libraryLog{log, logutil.NewThrottle(time.Second)})
 	if err := serve(context.Background(), cfg, log); err != nil {
 		log.Error("fatal", "err", err)
 		return 1
@@ -97,6 +102,9 @@ func healthcheck(args []string, lookup func(string) (string, bool), stderr io.Wr
 	fs.StringVar(&flagAddr, "admin-addr", "", "admin listen address (default: ADMIN_ADDR or 127.0.0.1:9090)")
 	fs.BoolVar(&ready, "ready", false, "probe /readyz (can take traffic) instead of /healthz (process alive)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() > 0 {
@@ -176,9 +184,6 @@ func healthcheck(args []string, lookup func(string) (string, bool), stderr io.Wr
 		}
 		return 0
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no address to probe")
-	}
 	_, _ = fmt.Fprintf(stderr, "healthcheck: %v\n", lastErr)
 	return 1
 }
@@ -187,14 +192,12 @@ func healthcheck(args []string, lookup func(string) (string, bool), stderr io.Wr
 // tries IPv4 first and falls back to IPv6; an explicit host is preserved.
 func probeHosts(host string) []string {
 	switch host {
-	case "", "0.0.0.0", "::", "[::]":
-		if host == "::" || host == "[::]" {
-			return []string{"::1"}
-		}
-		if host == "0.0.0.0" {
-			return []string{"127.0.0.1"}
-		}
+	case "":
 		return []string{"127.0.0.1", "::1"}
+	case "0.0.0.0":
+		return []string{"127.0.0.1"}
+	case "::":
+		return []string{"::1"}
 	default:
 		return []string{host}
 	}
@@ -241,6 +244,23 @@ func newLogger(cfg *config.Config, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
+// libraryLog takes what dependencies write with the standard log package.
+// net/http uses it when the destination sends what nobody asked for, and quotes
+// up to 4 KiB of it, which may be the body of a message sent back: the quoted
+// part is left out, and only one line a second gets through.
+type libraryLog struct {
+	log   *slog.Logger
+	every *logutil.Throttle
+}
+
+func (l libraryLog) Write(p []byte) (int, error) {
+	if ok, suppressed := l.every.Allow(); ok {
+		text, _, _ := strings.Cut(strings.TrimSpace(string(p)), `"`)
+		l.log.Warn("message from a library", "text", text, "suppressed", suppressed)
+	}
+	return len(p), nil
+}
+
 func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 	met := metrics.New()
 	build := buildinfo.Get()
@@ -263,10 +283,7 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 
 	// 2. Data directory: exclusive lock, then recover what a previous run left.
-	sp, err := spool.OpenWithOptions(cfg.DataDir, log, spool.Options{
-		MaxFailedBytes: cfg.MaxFailedBytes,
-		Metrics:        met,
-	})
+	sp, err := spool.Open(cfg.DataDir, log, spool.Options{MaxFailedBytes: cfg.MaxFailedBytes})
 	if err != nil {
 		return err
 	}
@@ -285,6 +302,7 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 		QueueSize:        cfg.QueueSize,
 		MaxInflightBytes: cfg.MaxInflightBytes,
 		Linger:           cfg.CommitLinger,
+		MinFree:          cfg.MinFreeBytes,
 		Handoff:          sp,
 		Logger:           log,
 		Metrics:          met,
@@ -298,19 +316,8 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 
 	// 4. Workers.
-	var dst sink.Sink = sink.Noop{}
-	if cfg.SinkURL != "" {
-		dst = sink.NewHTTP(sink.HTTPConfig{
-			URL:               cfg.SinkURL,
-			ProbeURL:          cfg.SinkProbeURL,
-			Timeout:           cfg.SinkTimeout,
-			MaxConns:          cfg.Workers * cfg.SinkConcurrency, // one warm connection per delivery in flight
-			Authorization:     cfg.SinkAuthorization,
-			Headers:           cfg.SinkHeaders,
-			PermanentStatuses: cfg.SinkPermanentStatuses,
-			KeyPointer:        cfg.SinkKeyJSONPointer,
-		})
-	} else {
+	dst := newSink(cfg)
+	if cfg.SinkURL == "" {
 		log.Warn("SINK_URL is not set: messages are stored and then discarded")
 	}
 	runner := &pipeline.Runner{
@@ -332,6 +339,7 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 		MaxFileAttempts: cfg.MaxFileAttempts,
 		RetryBase:       cfg.FileRetryBase,
 		RetryMax:        cfg.FileRetryMax,
+		DrainTimeout:    time.Duration(float64(cfg.ShutdownTimeout) * 0.90),
 		Logger:          log,
 		Metrics:         met,
 	}
@@ -339,6 +347,12 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 	// 5. HTTP front door, then the workers and admin endpoints.
 	if cfg.WebhookSecret == "" {
 		log.Warn("WEBHOOK_SECRET is not set: requests are not authenticated")
+	} else if strings.TrimSpace(cfg.WebhookSecret) != cfg.WebhookSecret {
+		// Typically the newline of `echo secret | base64` in a Kubernetes Secret.
+		log.Warn("WEBHOOK_SECRET starts or ends with white space, which is part of the key: unless the senders sign with it too, every request gets a 401")
+	}
+	if cfg.RateLimitPerMinute > 0 && slices.ContainsFunc(cfg.TrustedProxies, func(p string) bool { return strings.HasSuffix(p, "/0") }) {
+		log.Warn("TRUSTED_PROXIES trusts every address: a client that reaches this port directly chooses the address its rate limit is counted by")
 	}
 	srv, err := server.New(server.Config{
 		Endpoint:           cfg.Endpoint,
@@ -375,12 +389,17 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 			Backlog:  sp.BacklogStats,
 			Failed:   sp.FailedStats,
 			Build:    build,
+
+			Connections: srv.Connections,
 			Ready: func() (bool, string) {
 				if !ready.Load() {
 					return false, "shutting down"
 				}
 				if !w.Healthy() {
 					return false, "write-ahead log is not accepting data"
+				}
+				if w.DiskLow() {
+					return false, "disk is almost full"
 				}
 				if cfg.MaxBacklogBytes > 0 && sp.BacklogBytes() > cfg.MaxBacklogBytes {
 					return false, "processing backlog is full"
@@ -424,14 +443,20 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 	stop() // a second Ctrl+C now terminates immediately
 
-	// 6. One deadline for the whole sequence. A phase that expires is reported,
-	//    and anything still holding the spool is handed to a finalizer that
-	//    releases the lock only after the real writers stop.
+	// 6. One deadline for the whole sequence. A phase that expires is reported and
+	//    the next one goes on. The spool lock is released only once everything
+	//    that writes to the spool has stopped; if that does not happen in time,
+	//    the process exits with the lock held, and the system frees it when
+	//    nothing of this run can write any more.
 	start := time.Now()
 	deadline := start.Add(cfg.ShutdownTimeout)
 	httpDeadline := start.Add(time.Duration(float64(cfg.ShutdownTimeout) * 0.60))
 	walDeadline := start.Add(time.Duration(float64(cfg.ShutdownTimeout) * 0.85))
 	ready.Store(false)
+	// The workers start nothing new from now on, but the deliveries in flight may
+	// finish while the rest shuts down, until DrainTimeout: aborting them would
+	// make the next start repeat messages the destination already has.
+	stopRunner()
 
 	var errs []error
 	adminDone := make(chan error, 1)
@@ -445,7 +470,12 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 
 	if err := srv.Shutdown(time.Until(httpDeadline)); err != nil {
 		log.Warn("http shutdown did not drain in time; closing active connections", "err", err)
-		errs = append(errs, fmt.Errorf("http shutdown: %w", err))
+		// A client that stalls was never answered, so nothing it sent is lost: it
+		// must not turn a clean stop into a failure. A commit that is stuck shows
+		// up in the phases below.
+		if !errors.Is(err, context.DeadlineExceeded) {
+			errs = append(errs, fmt.Errorf("http shutdown: %w", err))
+		}
 	}
 	trackLn.CloseAll()
 
@@ -456,13 +486,11 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 		log.Error("wal did not close cleanly; unsynced data may remain in ingestions/ for recovery", "err", werr)
 		errs = append(errs, werr)
 	}
-	stopRunner()
 
 	if !waitUntil(runnerDone, deadline) {
 		log.Warn("workers did not stop in time; their files resume from the last checkpoint")
 		errs = append(errs, errors.New("workers did not stop before the shutdown deadline"))
 	}
-	dstCloser, _ := dst.(interface{ CloseIdleConnections() })
 
 	if adm != nil {
 		select {
@@ -488,8 +516,8 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 		<-srv.Done()
 		<-w.Done()
 		<-runnerDone
-		if dstCloser != nil {
-			dstCloser.CloseIdleConnections()
+		if h, ok := dst.(*sink.HTTP); ok {
+			h.CloseIdleConnections()
 		}
 		finalErr = sp.Close()
 		if finalErr != nil {
@@ -504,7 +532,7 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 			errs = append(errs, finalErr)
 		}
 	} else {
-		log.Warn("shutdown deadline expired; finalizer keeps the spool lock until active work stops",
+		log.Warn("shutdown deadline expired with work still active; exiting anyway, the next start recovers it",
 			"http_pending", !channelClosed(srv.Done()), "wal_pending", !channelClosed(w.Done()),
 			"workers_pending", !channelClosed(runnerDone))
 		errs = append(errs, errors.New("spool shutdown exceeded the global deadline"))
@@ -513,6 +541,24 @@ func serve(parent context.Context, cfg *config.Config, log *slog.Logger) error {
 		return errors.Join(append([]error{runErr}, errs...)...)
 	}
 	return runErr
+}
+
+// newSink builds the destination of the messages. Without SINK_URL it accepts
+// everything and keeps nothing.
+func newSink(cfg *config.Config) sink.Sink {
+	if cfg.SinkURL == "" {
+		return sink.Noop{}
+	}
+	return sink.NewHTTP(sink.HTTPConfig{
+		URL:               cfg.SinkURL,
+		ProbeURL:          cfg.SinkProbeURL,
+		Timeout:           cfg.SinkTimeout,
+		MaxConns:          cfg.Workers * cfg.SinkConcurrency, // one warm connection per delivery in flight
+		Authorization:     cfg.SinkAuthorization,
+		Headers:           cfg.SinkHeaders,
+		PermanentStatuses: cfg.SinkPermanentStatuses,
+		KeyPointer:        cfg.SinkKeyJSONPointer,
+	})
 }
 
 // walAppender adapts the concrete WAL writer to the server's interface, which
@@ -524,6 +570,7 @@ func (a walAppender) Submit(ctx context.Context, payload []byte) (server.Receipt
 }
 
 func (a walAppender) Healthy() bool { return a.w.Healthy() }
+func (a walAppender) DiskLow() bool { return a.w.DiskLow() }
 
 func channelClosed(ch <-chan struct{}) bool {
 	select {
@@ -546,10 +593,10 @@ func waitUntil(ch <-chan struct{}, deadline time.Time) bool {
 	}
 }
 
-// stopWALAndSpool is the shutdown used after the WAL has started but before the
-// normal serve loop owns the finalizer. It never releases the spool lock while
-// the writer may still be committing or handing off: on timeout a finalizer
-// retains ownership until w.Done closes.
+// stopWALAndSpool is the shutdown of a start that failed after the WAL was
+// opened. It never releases the spool lock while the writer may still be
+// committing or handing off: on timeout the lock stays taken until w.Done closes
+// or the process exits.
 func stopWALAndSpool(w *wal.Writer, sp *spool.Spool, timeout time.Duration, log *slog.Logger) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	werr := w.Close(ctx)
@@ -637,4 +684,13 @@ func (c *trackedConn) Close() error {
 		c.owner.mu.Unlock()
 	})
 	return c.Conn.Close()
+}
+
+// CloseWrite ends only our side, which the server needs to close a connection
+// without losing the last answer.
+func (c *trackedConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }

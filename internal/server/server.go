@@ -13,8 +13,10 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,21 +42,16 @@ type Receipt interface {
 // Appender is what the server needs from the WAL.
 type Appender interface {
 	Submit(ctx context.Context, payload []byte) (Receipt, error)
+	// Healthy and DiskLow tell beforehand that Submit would refuse a message, so
+	// that its body need not be read.
+	Healthy() bool
+	DiskLow() bool
 }
 
-// Backlog reports how much unprocessed data is waiting on disk.
+// Backlog reports how much is on disk: unprocessed data and dead letters.
 type Backlog interface {
 	BacklogBytes() int64
-}
-
-// deadLetterSizer is implemented by a Backlog that can also tell how much the
-// dead-letter directory holds (the spool does).
-type deadLetterSizer interface {
-	FailedBytes() int64
-}
-
-type failedSizeKnower interface {
-	FailedSizeKnown() bool
+	FailedStats() metrics.FailedStats
 }
 
 // Config configures the HTTP server.
@@ -109,7 +106,6 @@ type Server struct {
 	handler fasthttp.RequestHandler
 	w       Appender
 	backlog Backlog
-	dead    deadLetterSizer // nil when the backlog cannot report it
 	ver     *Verifier
 	log     *slog.Logger
 	met     *metrics.Metrics
@@ -124,10 +120,12 @@ type Server struct {
 	requestsClosed bool
 	requestsDone   chan struct{}
 
-	// Both lines can repeat thousands of times per second while the disk is
-	// failing; they are throttled so the log keeps the signal, not the flood.
+	// These lines can repeat for every request while the disk is failing, a
+	// sender is broken or the proxy is misconfigured; they are throttled so the
+	// log keeps the signal, not the flood.
 	notPersisted *logutil.Throttle
 	failed       *logutil.Throttle
+	sharedLimit  *logutil.Throttle
 }
 
 // New builds the server and its routes.
@@ -146,9 +144,6 @@ func New(cfg Config, w Appender, backlog Backlog, log *slog.Logger) (*Server, er
 	}
 	if cfg.AckTimeout <= 0 {
 		cfg.AckTimeout = 5 * time.Second
-	}
-	if cfg.SignatureScheme == "" {
-		cfg.SignatureScheme = signature.Generic
 	}
 	cfg.SignatureScheme = signature.Normalize(string(cfg.SignatureScheme))
 	if !signature.Valid(string(cfg.SignatureScheme)) {
@@ -172,12 +167,10 @@ func New(cfg Config, w Appender, backlog Backlog, log *slog.Logger) (*Server, er
 		requestsDone: make(chan struct{}),
 		notPersisted: logutil.NewThrottle(time.Second),
 		failed:       logutil.NewThrottle(time.Second),
-	}
-	if d, ok := backlog.(deadLetterSizer); ok {
-		s.dead = d
+		sharedLimit:  logutil.NewThrottle(time.Minute),
 	}
 	if cfg.Secret != "" {
-		s.ver = NewSchemeVerifier(cfg.SignatureScheme, cfg.Secret, cfg.TimestampHeader != "", cfg.Tolerance)
+		s.ver = NewVerifier(cfg.SignatureScheme, cfg.Secret, cfg.TimestampHeader != "", cfg.Tolerance)
 	}
 
 	fcfg := fiber.Config{
@@ -203,15 +196,20 @@ func New(cfg Config, w Appender, backlog Backlog, log *slog.Logger) (*Server, er
 	}
 	s.app = fiber.New(fcfg)
 	s.app.Server().CloseOnShutdown = true
+	// Without this the error of a malformed header, which is logged, quotes the
+	// request: its URL, its signature and the start of its body.
+	s.app.Server().SecureErrorLogMessage = true
+	s.app.Server().Logger = connectionLog{log}
 	s.app.Use(s.recoverPanic)
 
 	handlers := []any{s.entry, s.webhook}
 	if cfg.RateLimitPerMinute > 0 {
 		handlers = []any{s.entry, limiter.New(limiter.Config{
-			Max:        cfg.RateLimitPerMinute,
-			Expiration: time.Minute,
+			Max:          cfg.RateLimitPerMinute,
+			Expiration:   time.Minute,
+			KeyGenerator: s.rateLimitKey,
 			LimitReached: func(c fiber.Ctx) error {
-				c.Response().SetConnectionClose()
+				closeAfterAnswer(c.RequestCtx())
 				return s.reject(c, fiber.StatusTooManyRequests, "rate_limited", "too many requests")
 			},
 		}), s.webhook}
@@ -222,13 +220,18 @@ func New(cfg Config, w Appender, backlog Backlog, log *slog.Logger) (*Server, er
 	return s, nil
 }
 
-// App exposes the Fiber app (used by tests with app.Test).
-func (s *Server) App() *fiber.App { return s.app }
-
 // Serve blocks serving on ln until Shutdown is called. Binding the listener
 // first lets a busy port fail before anything else is started.
 func (s *Server) Serve(ln net.Listener) error {
-	return s.app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true})
+	return s.app.Listener(lingerListener{ln}, fiber.ListenConfig{DisableStartupMessage: true})
+}
+
+// Connections reports the connections open now and those refused so far because
+// MaxConnections were open. The latter never become a request, so no other
+// counter knows about them.
+func (s *Server) Connections() (open, refused int64) {
+	srv := s.app.Server()
+	return max(0, int64(srv.GetOpenConnectionsCount())), int64(srv.GetRejectedConnectionsCount())
 }
 
 // Shutdown stops accepting connections and gives in-flight requests up to
@@ -266,15 +269,13 @@ type preflightState struct {
 // Close lets fasthttp release a reservation that was admitted in the header
 // phase but whose body phase never ran (client disconnect, timeout, refusal).
 func (p *preflightState) Close() error {
-	if p != nil && p.lease != nil {
-		_ = p.lease.Close()
-		p.lease = nil
-	}
+	p.lease.Close()
+	p.lease = nil
 	return nil
 }
 
 // bodyLease accounts one body plus its compaction scratch against the global
-// budget. It is idempotent: fasthttp may close it when the connection ends.
+// budget. Releasing it twice is harmless.
 type bodyLease struct {
 	s       *Server
 	amount  int64
@@ -283,6 +284,7 @@ type bodyLease struct {
 	rawOnce sync.Once
 }
 
+// ReleaseRaw gives back the part of the body as it was received.
 func (l *bodyLease) ReleaseRaw() {
 	if l == nil {
 		return
@@ -296,22 +298,16 @@ func (l *bodyLease) ReleaseRaw() {
 	})
 }
 
-func (l *bodyLease) Close() error {
+// Close gives back all that is left.
+func (l *bodyLease) Close() {
 	if l == nil {
-		return nil
+		return
 	}
 	l.once.Do(func() {
-		l.rawOnce.Do(func() {
-			if l.raw > 0 && l.amount >= l.raw {
-				l.s.subBody(l.raw)
-				l.amount -= l.raw
-			}
-			l.raw = 0
-		})
+		l.ReleaseRaw()
 		l.s.subBody(l.amount)
 		l.amount = 0
 	})
-	return nil
 }
 
 func (s *Server) subBody(n int64) {
@@ -322,15 +318,19 @@ func (s *Server) subBody(n int64) {
 	s.met.BodyReservedBytes.Add(-n)
 }
 
-// reserveBody uses a compare-and-swap with the remaining room check, so the
-// sum can never overflow or exceed the budget by a racing admission.
-func (s *Server) reserveBody(n int64) (*bodyLease, bool) {
+// reserveBody charges the body with this declared length (negative when it is
+// chunked: then it is only known to be cut at one byte past the limit) and its
+// compacted copy. The compare-and-swap with the remaining room check keeps the
+// sum from overflowing or exceeding the budget by a racing admission.
+func (s *Server) reserveBody(declared, limit int64) (*bodyLease, bool) {
 	if s.cfg.MaxBodyMemory <= 0 {
 		return &bodyLease{s: s}, true
 	}
-	if n < 0 {
-		return nil, false
+	raw, compacted := declared, declared
+	if declared < 0 {
+		raw, compacted = limit+1, limit
 	}
+	n := raw + compacted
 	for {
 		used := s.bodyMem.Load()
 		if used > s.cfg.MaxBodyMemory || n > s.cfg.MaxBodyMemory-used {
@@ -338,7 +338,7 @@ func (s *Server) reserveBody(n int64) (*bodyLease, bool) {
 		}
 		if s.bodyMem.CompareAndSwap(used, used+n) {
 			s.met.BodyReservedBytes.Add(n)
-			return &bodyLease{s: s, amount: n}, true
+			return &bodyLease{s: s, amount: n, raw: raw}, true
 		}
 	}
 }
@@ -371,7 +371,7 @@ func (s *Server) expect(ctx *fasthttp.RequestCtx) (status int) {
 			st.approved = false
 			ctx.Response.Reset()
 			ctx.SetStatusCode(fiber.StatusInternalServerError)
-			ctx.Response.SetConnectionClose()
+			closeAfterAnswer(ctx)
 			status = fiber.StatusInternalServerError
 		}
 	}()
@@ -396,13 +396,13 @@ func (s *Server) webhook(c fiber.Ctx) error {
 	// Fiber would transparently inflate a compressed body, bypassing BodyLimit
 	// (decompression bomb) and invalidating the signature over the raw bytes.
 	if c.Get(fiber.HeaderContentEncoding) != "" {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		return s.reject(c, fiber.StatusUnsupportedMediaType, "unsupported_encoding", "Content-Encoding is not supported")
 	}
 
 	if st != nil && st.approved {
 		if reason, msg, ok := s.admissionReason(); !ok {
-			c.Response().SetConnectionClose()
+			closeAfterAnswer(c.RequestCtx())
 			return s.unavailable(c, reason, msg)
 		}
 	}
@@ -410,7 +410,7 @@ func (s *Server) webhook(c fiber.Ctx) error {
 	if !ok {
 		return nil // already answered, connection closed
 	}
-	defer func() { _ = lease.Close() }()
+	defer lease.Close()
 	if len(body) == 0 {
 		return s.reject(c, fiber.StatusBadRequest, "empty_body", "empty body")
 	}
@@ -426,13 +426,17 @@ func (s *Server) webhook(c fiber.Ctx) error {
 
 	// One message = one line: compact away every insignificant newline. Compact
 	// validates as it goes, so this is the only JSON pass over the body.
-	scratchCap := len(body)
-	scratch := bytes.NewBuffer(make([]byte, 0, scratchCap))
+	scratch := bytes.NewBuffer(make([]byte, 0, len(body)))
 	if err := json.Compact(scratch, body); err != nil {
 		return s.reject(c, fiber.StatusBadRequest, "invalid_json", "body is not valid JSON")
 	}
 	// The raw buffer is no longer needed; release its charge now.
 	lease.ReleaseRaw()
+
+	if challenge, ok := s.slackChallenge(scratch.Bytes()); ok {
+		s.log.Info("answered Slack's URL verification")
+		return c.SendString(challenge)
+	}
 
 	// Conditions can change while the body is being read (especially after a
 	// 100 Continue); check them again without reserving a second time.
@@ -444,7 +448,7 @@ func (s *Server) webhook(c fiber.Ctx) error {
 	defer cancel()
 	start := time.Now()
 	rec, err := s.w.Submit(ctx, scratch.Bytes())
-	_ = lease.Close() // Submit owns its copy, whatever the result
+	lease.Close() // Submit owns its copy, whatever the result
 	var waitErr error
 	if err == nil {
 		waitErr = rec.Wait(ctx)
@@ -463,6 +467,8 @@ func (s *Server) webhook(c fiber.Ctx) error {
 		return s.unavailable(c, "ack_timeout", "timed out waiting for the disk; the result is indeterminate")
 	case errors.Is(err, wal.ErrOverloaded), errors.Is(waitErr, wal.ErrOverloaded):
 		return s.unavailable(c, "overloaded", "the server is overloaded")
+	case errors.Is(err, wal.ErrDiskLow), errors.Is(waitErr, wal.ErrDiskLow):
+		return s.unavailable(c, "disk_low", "the disk is almost full")
 	case errors.Is(err, wal.ErrClosed), errors.Is(waitErr, wal.ErrClosed):
 		return s.unavailable(c, "shutting_down", "the server is shutting down")
 	case errors.Is(err, wal.ErrNewline), errors.Is(waitErr, wal.ErrNewline):
@@ -482,47 +488,49 @@ func (s *Server) webhook(c fiber.Ctx) error {
 	}
 }
 
+// slackChallenge returns what Slack expects back when it verifies a Request URL:
+// without it the URL cannot be registered. It is a handshake and not an event,
+// so it is answered and not stored, and only once its signature has been
+// verified.
+func (s *Server) slackChallenge(body []byte) (string, bool) {
+	const kind = "url_verification"
+	if s.ver == nil || s.cfg.SignatureScheme != SchemeSlack || !bytes.Contains(body, []byte(kind)) {
+		return "", false
+	}
+	var msg struct {
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+	}
+	if json.Unmarshal(body, &msg) != nil || msg.Type != kind || msg.Challenge == "" {
+		return "", false
+	}
+	return msg.Challenge, true
+}
+
 // preflight performs the header-only admission pass.
 func (s *Server) preflight(c fiber.Ctx, st *preflightState) error {
 	if c.Get(fiber.HeaderContentEncoding) != "" {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		return s.reject(c, fiber.StatusUnsupportedMediaType, "unsupported_encoding", "Content-Encoding is not supported")
 	}
 	limit := int64(s.cfg.MaxMessageSize)
-	declared := c.Request().Header.ContentLength()
-	if declared >= 0 && int64(declared) > limit {
-		c.Response().SetConnectionClose()
+	declared := int64(c.Request().Header.ContentLength()) // negative for a chunked body
+	if declared > limit {
+		closeAfterAnswer(c.RequestCtx())
 		return s.reject(c, fiber.StatusRequestEntityTooLarge, "too_large", "Request Entity Too Large")
 	}
 	if reason, msg, ok := s.admissionReason(); !ok {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		return s.unavailable(c, reason, msg)
 	}
-	amount := reservationFor(int64(declared), limit)
-	lease, ok := s.reserveBody(amount)
+	lease, ok := s.reserveBody(declared, limit)
 	if !ok {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		return s.unavailable(c, "body_memory_full", "too many request bodies in memory")
-	}
-	var raw int64
-	if declared >= 0 {
-		raw = int64(declared)
-	} else {
-		raw = limit + 1
-	}
-	if lease.amount > 0 {
-		lease.raw = raw
 	}
 	st.lease = lease
 	st.approved = true
 	return nil
-}
-
-func reservationFor(declared, limit int64) int64 {
-	if declared >= 0 {
-		return 2 * declared
-	}
-	return 2*limit + 1
 }
 
 // admissionReason evaluates the mutable load thresholds without touching disk.
@@ -530,14 +538,8 @@ func (s *Server) admissionReason() (reason, msg string, ok bool) {
 	if s.backlog != nil && s.cfg.MaxBacklogBytes > 0 && s.backlog.BacklogBytes() > s.cfg.MaxBacklogBytes {
 		return "backlog_full", "the processing backlog is full", false
 	}
-	if s.dead != nil && s.cfg.MaxFailedBytes > 0 {
-		var failed metrics.FailedStats
-		if reporter, ok := s.dead.(interface{ FailedStats() metrics.FailedStats }); ok {
-			failed = reporter.FailedStats()
-		} else {
-			k, canTell := s.dead.(failedSizeKnower)
-			failed = metrics.FailedStats{Known: !canTell || k.FailedSizeKnown(), Bytes: s.dead.FailedBytes()}
-		}
+	if s.backlog != nil && s.cfg.MaxFailedBytes > 0 {
+		failed := s.backlog.FailedStats()
 		if !failed.Known {
 			return "failed_size_unknown", "the dead-letter directory size is not known", false
 		}
@@ -545,16 +547,19 @@ func (s *Server) admissionReason() (reason, msg string, ok bool) {
 			return "failed_full", "the dead-letter directory is full", false
 		}
 	}
-	if w, ok := s.w.(interface{ Healthy() bool }); ok && !w.Healthy() {
+	if !s.w.Healthy() {
 		return "unavailable", "storage is unavailable", false
+	}
+	if s.w.DiskLow() {
+		return "disk_low", "the disk is almost full", false
 	}
 	return "", "", true
 }
 
 // readBody admits the request body against the memory budget and reads it. On
 // success the caller must call lease.Close when it no longer needs the buffer.
-// When ok is false the request has already been answered and the connection is
-// closing; no attempt is made to drain the rest of the body.
+// When ok is false the request has already been answered and its connection is
+// closing; the rest of the body is thrown away (see lingerConn).
 //
 // For a known Content-Length the body is read exactly; for a chunked body it is
 // read up to the limit plus one byte, which is enough to reject it.
@@ -562,7 +567,7 @@ func (s *Server) readBody(c fiber.Ctx, st *preflightState) (body []byte, lease *
 	limit := int64(s.cfg.MaxMessageSize)
 	declared := int64(c.Request().Header.ContentLength())
 	if declared > limit {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		_ = s.reject(c, fiber.StatusRequestEntityTooLarge, "too_large", "Request Entity Too Large")
 		return nil, nil, false
 	}
@@ -572,31 +577,22 @@ func (s *Server) readBody(c fiber.Ctx, st *preflightState) (body []byte, lease *
 		st.lease = nil
 	} else {
 		var reserved bool
-		lease, reserved = s.reserveBody(reservationFor(int64(declared), limit))
+		lease, reserved = s.reserveBody(declared, limit)
 		if !reserved {
-			c.Response().SetConnectionClose()
+			closeAfterAnswer(c.RequestCtx())
 			_ = s.unavailable(c, "body_memory_full", "too many request bodies in memory")
 			return nil, nil, false
-		}
-		var raw int64
-		if declared >= 0 {
-			raw = int64(declared)
-		} else {
-			raw = limit + 1
-		}
-		if lease.amount > 0 {
-			lease.raw = raw
 		}
 	}
 
 	held := lease
 	defer func() {
 		if !ok {
-			_ = held.Close()
+			held.Close()
 		}
 	}()
 	refuse := func(reason string, code int, msg string) ([]byte, *bodyLease, bool) {
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		if code == fiber.StatusServiceUnavailable {
 			_ = s.unavailable(c, reason, msg)
 		} else {
@@ -613,7 +609,7 @@ func (s *Server) readBody(c fiber.Ctx, st *preflightState) (body []byte, lease *
 			body = make([]byte, declared)
 			n, rerr := io.ReadFull(stream, body)
 			if rerr != nil || int64(n) != declared {
-				return refuse("bad_body", fiber.StatusBadRequest, "the request body could not be read")
+				return refuse(bodyFailure(rerr))
 			}
 		} else {
 			buf := make([]byte, limit+1)
@@ -629,7 +625,7 @@ func (s *Server) readBody(c fiber.Ctx, st *preflightState) (body []byte, lease *
 					break
 				}
 				if rerr != nil {
-					return refuse("bad_body", fiber.StatusBadRequest, "the request body could not be read")
+					return refuse(bodyFailure(rerr))
 				}
 			}
 		}
@@ -641,10 +637,59 @@ func (s *Server) readBody(c fiber.Ctx, st *preflightState) (body []byte, lease *
 		body = make([]byte, len(raw))
 		copy(body, raw)
 	}
-	if int64(len(body)) > limit {
-		return refuse("too_large", fiber.StatusRequestEntityTooLarge, "Request Entity Too Large")
-	}
 	return body, lease, true
+}
+
+// bodyFailure tells a body that did not arrive in time, which is worth sending
+// again, from one that was malformed or cut short.
+func bodyFailure(err error) (reason string, code int, msg string) {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "read_timeout", fiber.StatusRequestTimeout, "the request body did not arrive in time"
+	}
+	return "bad_body", fiber.StatusBadRequest, "the request body could not be read"
+}
+
+// connectionLog keeps the two lines of fasthttp about connections that never
+// become a request; fasthttp already limits their rate. Every other line quotes
+// what clients send, or is about a request that our own log covers.
+type connectionLog struct{ log *slog.Logger }
+
+func (l connectionLog) Printf(format string, args ...any) {
+	switch {
+	case strings.HasPrefix(format, "The incoming connection cannot be served"):
+		l.log.Warn("refusing connections: MAX_CONNECTIONS are open")
+	case strings.HasPrefix(format, "Temporary error when accepting new connections"):
+		l.log.Warn("cannot accept connections", "err", fmt.Sprint(args...))
+	}
+}
+
+// rateLimitKey tells the clients apart. When a trusted proxy sends no address
+// that Fiber can read ("203.0.113.7:51000", "unknown", no header at all), the
+// client is the proxy itself and everybody behind it shares one limit.
+func (s *Server) rateLimitKey(c fiber.Ctx) string {
+	ip := c.IP()
+	if c.IsProxyTrusted() && ip == c.RequestCtx().RemoteIP().String() {
+		if ok, suppressed := s.sharedLimit.Allow(); ok {
+			s.log.Warn("no client address in the proxy header: every client of this proxy shares one rate limit",
+				"header", s.cfg.ProxyHeader, "proxy", ip, "suppressed", suppressed)
+		}
+	}
+	return clientKey(ip)
+}
+
+// clientKey is what the rate limit counts: an IPv4 address, or the /64 network
+// of an IPv6 one, because a single customer owns all of its 2^64 addresses.
+func clientKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	if addr = addr.Unmap().WithZone(""); addr.Is4() {
+		return addr.String()
+	}
+	network, _ := addr.Prefix(64)
+	return network.String()
 }
 
 // reject answers a client error (4xx).
@@ -666,17 +711,17 @@ func (s *Server) errorHandler(c fiber.Ctx, err error) error {
 	if errors.As(err, &fe) {
 		code = fe.Code
 	}
+	closeAfterAnswer(c.RequestCtx())
 	reason := "error"
 	switch code {
 	case fiber.StatusRequestEntityTooLarge:
 		reason = "too_large"
-		c.Response().SetConnectionClose()
 	case fiber.StatusMethodNotAllowed:
 		reason = "method_not_allowed"
-		c.Response().SetConnectionClose()
 	case fiber.StatusNotFound:
 		reason = "not_found"
-		c.Response().SetConnectionClose()
+	case fiber.StatusRequestTimeout: // the headers did not arrive in time
+		reason = "read_timeout"
 	default:
 		if ok, suppressed := s.failed.Allow(); ok {
 			s.log.Warn("request failed", "code", code, "err", err, "suppressed", suppressed)
@@ -692,7 +737,7 @@ func (s *Server) recoverPanic(c fiber.Ctx) (err error) {
 	s.requestMu.Lock()
 	if s.requestsClosed {
 		s.requestMu.Unlock()
-		c.Response().SetConnectionClose()
+		closeAfterAnswer(c.RequestCtx())
 		return s.unavailable(c, "shutting_down", "the server is shutting down")
 	}
 	s.activeRequests++
@@ -708,7 +753,7 @@ func (s *Server) recoverPanic(c fiber.Ctx) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			s.log.Error("panic in request", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
-			c.Response().SetConnectionClose()
+			closeAfterAnswer(c.RequestCtx())
 			s.met.Reject("panic")
 			err = c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 				"error": "internal server error", "reason": "panic",

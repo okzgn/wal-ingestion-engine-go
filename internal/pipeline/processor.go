@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/sink"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/walfile"
 )
 
 // ErrRetryLater is returned (wrapped) when a file could not be completed but is
@@ -112,12 +115,24 @@ type Processor struct {
 
 	carryMu sync.Mutex
 	carry   map[string]map[uint64]carryMark
-	stalls  map[string]stall
+	// unsaved is the prefix of a file that is dealt with but whose checkpoint
+	// did not fit on the disk (see attempt.persist).
+	unsaved map[string]uint64
+	// cleaning marks the finished files whose removal is still pending.
+	cleaning map[string]bool
+	stalls   map[string]stall
+
+	// probeSpent is set when a message is given up on the word of the probe,
+	// and cleared by any real delivery. A probe that only tells that a process
+	// is running succeeds all through an outage behind it: without this, every
+	// message of the outage would be given up on, one after another.
+	probeSpent atomic.Bool
 
 	// remove deletes a finished file or its checkpoint; tests inject faults here.
 	remove         func(path string) error
 	rename         func(oldPath, newPath string) error
 	syncDir        func(path string) error
+	openCheckpoint func(path string) (*Checkpoint, uint64, error)
 	saveCheckpoint func(*Checkpoint, uint64) error
 }
 
@@ -168,9 +183,12 @@ func NewProcessor(o Options) *Processor {
 		remove:         func(path string) error { return fsutil.RemoveWithRetry(path, 5) },
 		rename:         func(oldPath, newPath string) error { return fsutil.RenameNoReplaceWithRetry(oldPath, newPath, 5) },
 		syncDir:        fsutil.SyncDir,
+		openCheckpoint: OpenCheckpoint,
 		saveCheckpoint: (*Checkpoint).Save,
 	}
 	p.carry = map[string]map[uint64]carryMark{}
+	p.unsaved = map[string]uint64{}
+	p.cleaning = map[string]bool{}
 	p.stalls = map[string]stall{}
 	p.bufs.New = func() any { return new([]byte) }
 	return p
@@ -192,12 +210,12 @@ func (p *Processor) freeLine(bp *[]byte) {
 }
 
 // carryOver remembers, for one file, the lines dealt with beyond its durable
-// checkpoint. The memory is lost in a crash: that is the redelivery the window
-// bounds.
-func (p *Processor) carryOver(path string, settled map[uint64]bool, decisions map[uint64]string, durable map[uint64]bool, saved uint64) {
+// checkpoint: the prefix that could not be saved, if any, and the lines after
+// it. The memory is lost in a crash: that is the redelivery the window bounds.
+func (p *Processor) carryOver(path string, settled map[uint64]bool, decisions map[uint64]string, durable map[uint64]bool, saved, prefix uint64) {
 	keep := map[uint64]carryMark{}
 	for n, delivered := range settled {
-		if n <= saved {
+		if n <= prefix {
 			continue
 		}
 		if delivered {
@@ -205,26 +223,31 @@ func (p *Processor) carryOver(path string, settled map[uint64]bool, decisions ma
 		}
 	}
 	for n, reason := range decisions {
-		if n <= saved {
+		if n <= prefix {
 			continue
 		}
 		keep[n] = carryMark{dead: true, durable: durable[n], reason: reason}
 	}
 	p.carryMu.Lock()
 	defer p.carryMu.Unlock()
-	if len(keep) == 0 {
-		delete(p.carry, path)
-		return
+	delete(p.carry, path)
+	delete(p.unsaved, path)
+	if len(keep) > 0 {
+		p.carry[path] = keep
 	}
-	p.carry[path] = keep
+	if prefix > saved {
+		p.unsaved[path] = prefix
+	}
 }
 
-func (p *Processor) takeCarry(path string) map[uint64]carryMark {
+// takeCarry returns, and forgets, what carryOver remembered.
+func (p *Processor) takeCarry(path string) (lines map[uint64]carryMark, prefix uint64) {
 	p.carryMu.Lock()
 	defer p.carryMu.Unlock()
-	keep := p.carry[path]
+	lines, prefix = p.carry[path], p.unsaved[path]
 	delete(p.carry, path)
-	return keep
+	delete(p.unsaved, path)
+	return lines, prefix
 }
 
 // Forget drops what the processor remembers about a file that will not be
@@ -232,6 +255,24 @@ func (p *Processor) takeCarry(path string) map[uint64]carryMark {
 func (p *Processor) Forget(path string) {
 	p.takeCarry(path)
 	p.clearStall(path)
+	p.noteCleaning(path, false)
+}
+
+// noteCleaning records whether only the removal of a finished file is left.
+func (p *Processor) noteCleaning(path string, pending bool) {
+	p.carryMu.Lock()
+	defer p.carryMu.Unlock()
+	if pending {
+		p.cleaning[path] = true
+	} else {
+		delete(p.cleaning, path)
+	}
+}
+
+func (p *Processor) isCleaning(path string) bool {
+	p.carryMu.Lock()
+	defer p.carryMu.Unlock()
+	return p.cleaning[path]
 }
 
 // StallError is returned when a file is postponed because the delivery of one
@@ -288,6 +329,12 @@ func (p *Processor) suspectLine(path string, done uint64) (uint64, int) {
 	return st.line, st.rounds
 }
 
+// noteDelivered counts a message that the destination accepted.
+func (p *Processor) noteDelivered() {
+	p.o.Metrics.Delivered.Add(1)
+	p.probeSpent.Store(false)
+}
+
 // outcome is the result of delivering one line.
 type outcome struct {
 	lineNo uint64
@@ -295,22 +342,30 @@ type outcome struct {
 	line   *[]byte
 }
 
-// ProcessFile delivers every message of the file at path. It returns:
+// process delivers every message of the file at path. It returns:
 //
 //   - nil when the file was fully handled and has been removed;
-//   - ctx.Err() when interrupted (progress is checkpointed, the file is kept);
+//   - stop.Err() when interrupted (progress is checkpointed, the file is kept);
 //   - an error wrapping ErrRetryLater when the file must be tried again later
 //     (ErrCleanupPending when only its removal is left).
-func (p *Processor) ProcessFile(ctx context.Context, path string) (result error) {
+//
+// Once stop is cancelled nothing new is started, but the deliveries in flight
+// may finish until ctx is cancelled too. A delivery that is aborted may have
+// reached the destination, and has to be repeated.
+func (p *Processor) process(stop, ctx context.Context, path string) (result error) {
 	defer func() {
 		var stalled *StallError
 		if !errors.As(result, &stalled) {
 			p.clearStall(path)
 		}
+		if result == nil {
+			p.takeCarry(path) // the file is gone
+		}
+		p.noteCleaning(path, errors.Is(result, ErrCleanupPending))
 	}()
 	name := filepath.Base(path)
 	log := p.o.Logger.With("file", name)
-	gcPath := strings.TrimSuffix(path, spool.FileExt) + spool.GCExt
+	gcPath := walfile.GCName(path)
 
 	_, statErr := os.Stat(path)
 	if statErr != nil {
@@ -324,6 +379,9 @@ func (p *Processor) ProcessFile(ctx context.Context, path string) (result error)
 			return fmt.Errorf("%w: inspect cleanup phase: %v", ErrRetryLater, err)
 		}
 		// No data file remains: only a leftover checkpoint can be retired.
+		if !p.isCleaning(path) {
+			log.Error("data file vanished from processing/ before it was finished; whatever it still held is not going to be delivered")
+		}
 		return p.finishCleanup("", path+spool.CheckpointExt, log)
 	}
 	if _, err := os.Stat(gcPath); err == nil {
@@ -332,11 +390,14 @@ func (p *Processor) ProcessFile(ctx context.Context, path string) (result error)
 		return fmt.Errorf("%w: inspect cleanup phase: %v", ErrRetryLater, err)
 	}
 
-	a, err := p.openAttempt(ctx, path, name, log)
+	a, err := p.openAttempt(stop, ctx, path, name, log)
 	if err != nil {
 		return err
 	}
 	a.scan()
+	if a.decideSuspect() {
+		a.scan()
+	}
 	return a.finish(gcPath)
 }
 
@@ -382,11 +443,12 @@ func (p *Processor) finishCleanup(gcPath, ckptPath string, log *slog.Logger) err
 }
 
 // deliver sends one message, preparing it once and retrying transient failures
-// with exponential backoff. A panic in the sink becomes an operational error,
-// never a permanent verdict or delivery evidence.
-func (p *Processor) deliver(ctx context.Context, key string, line []byte) error {
+// with exponential backoff until stop is cancelled; ctx aborts a request that is
+// already on its way. A panic in the sink becomes an operational error, never a
+// permanent verdict or delivery evidence.
+func (p *Processor) deliver(stop, ctx context.Context, key string, line []byte) error {
 	r := p.o.Retry
-	do := func(ctx context.Context) error { return p.deliverOnce(ctx, key, line) }
+	do := func(ctx context.Context) error { return p.o.Sink.Deliver(ctx, key, line) }
 	if prep, ok := p.o.Sink.(sink.Preparer); ok {
 		prepared, err := safePrepare(prep, key, line)
 		if err != nil {
@@ -400,28 +462,17 @@ func (p *Processor) deliver(ctx context.Context, key string, line []byte) error 
 		if err == nil || sink.IsPermanent(err) || sink.IsInternal(err) {
 			return err
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if stop.Err() != nil {
+			return stop.Err()
 		}
 		if attempt >= r.MaxAttempts {
-			return fmt.Errorf("giving up after %d attempts: %w", attempt, err)
+			return fmt.Errorf("not delivered after %d attempts: %w", attempt, err)
 		}
 		p.o.Metrics.Retried.Add(1)
-		if serr := sleep(ctx, backoff.Delay(attempt, r.BaseDelay, r.MaxDelay)); serr != nil {
+		if serr := sleep(stop, backoff.Delay(attempt, r.BaseDelay, r.MaxDelay)); serr != nil {
 			return serr
 		}
 	}
-}
-
-func (p *Processor) deliverOnce(ctx context.Context, key string, line []byte) error {
-	if prep, ok := p.o.Sink.(sink.Preparer); ok {
-		prepared, err := safePrepare(prep, key, line)
-		if err != nil {
-			return err
-		}
-		return safePrepared(prepared, ctx)
-	}
-	return p.o.Sink.Deliver(ctx, key, line)
 }
 
 func safePrepare(prep sink.Preparer, key string, line []byte) (prepared sink.Prepared, err error) {
@@ -449,12 +500,6 @@ func safeProbe(prober sink.Prober, ctx context.Context) (err error) {
 		}
 	}()
 	return prober.Probe(ctx)
-}
-
-// Backoff returns the delay before retry number attempt (1-based): exponential
-// from base, capped at max, with equal jitter in [d/2, d].
-func Backoff(attempt int, base, max time.Duration) time.Duration {
-	return backoff.Delay(attempt, base, max)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -509,8 +554,7 @@ func legacyCheckpoint(path string, maxLine int) (uint64, bool) {
 type badWriter struct {
 	path       string
 	dir        string
-	listExists bool
-	src        *os.File
+	src        io.ReaderAt // the data file
 	note       func(path string, size int64)
 	reserve    func(path string, size int64) func(int64)
 	f          *os.File
@@ -547,16 +591,13 @@ func (b *badWriter) write(lineNo uint64, reason string, payload []byte) error {
 	if err := b.open(); err != nil {
 		return err
 	}
-	if err := b.beginGroup(); err != nil {
-		return err
-	}
 	rec := make([]byte, 0, len(reason)+len(payload)+32)
 	rec = appendBadHeader(rec, lineNo, reason)
 	rec = append(rec, payload...)
 	rec = append(rec, '\n')
 	b.dirty = true
 	b.publishNote(b.offset + int64(len(rec)))
-	if err := fsutil.WriteFull(b.f, rec); err != nil {
+	if _, err := b.f.Write(rec); err != nil {
 		b.err = err
 		return err
 	}
@@ -565,38 +606,25 @@ func (b *badWriter) write(lineNo uint64, reason string, payload []byte) error {
 	return nil
 }
 
-// writeFrom dead-letters the n bytes at offset off of the file src. The payload
+// writeFrom dead-letters the n bytes at offset off of the data file. The payload
 // is streamed, so a record of any size is kept whole without being loaded.
-func (b *badWriter) writeFrom(lineNo uint64, reason, src string, off, n int64) error {
+func (b *badWriter) writeFrom(lineNo uint64, reason string, off, n int64) error {
 	if err := b.open(); err != nil {
 		return err
 	}
-	if err := b.beginGroup(); err != nil {
-		return err
-	}
-	in := b.src
-	if in == nil {
-		var err error
-		in, err = os.Open(src) //nolint:gosec // G304: src is the data file being dead-lettered
-		if err != nil {
-			return err // nothing was written: the dead-letter file is still sound
-		}
-		defer func() { _ = in.Close() }()
-	}
-
 	header := appendBadHeader(nil, lineNo, reason)
 	record := int64(len(header)) + n + 1
 	b.publishNote(b.offset + record)
 	b.dirty = true
-	if err := fsutil.WriteFull(b.f, header); err != nil {
+	if _, err := b.f.Write(header); err != nil {
 		b.err = err
 		return err
 	}
-	if err := deadletter.CopyExactly(b.f, in, off, n); err != nil {
+	if err := deadletter.CopyExactly(b.f, b.src, off, n); err != nil {
 		b.err = err
 		return err
 	}
-	if err := fsutil.WriteFull(b.f, []byte{'\n'}); err != nil {
+	if _, err := b.f.Write([]byte{'\n'}); err != nil {
 		b.err = err
 		return err
 	}
@@ -605,34 +633,28 @@ func (b *badWriter) writeFrom(lineNo uint64, reason, src string, off, n int64) e
 	return nil
 }
 
-// open creates the dead-letter file on first use and resolves any journal left
-// by an earlier interrupted append.
+// open gets the writer ready for a record: it starts a group unless one is
+// active, and creates the dead-letter file on first use.
 func (b *badWriter) open() error {
 	if b.err != nil {
 		return b.err
+	}
+	if err := b.beginGroup(); err != nil {
+		return err
 	}
 	if b.f != nil {
 		return nil
 	}
 	if b.reserve != nil {
-		b.releaseTxn = b.reserve(deadletter.TxnPath(b.path), int64(deadletter.MaxJournalBytes))
+		b.releaseBad = b.reserve(b.path, b.offset)
 	}
-	offset, err := deadletter.Begin(b.path, b.listExists)
-	if err != nil {
-		b.err = err
-		return err
-	}
-	if b.reserve != nil {
-		b.releaseBad = b.reserve(b.path, offset)
-	}
-	b.publishTxn(true)
 	f, err := os.OpenFile(b.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		b.err = err
 		return err
 	}
-	b.f, b.offset, b.txnActive = f, offset, true
-	b.publishNote(offset)
+	b.f = f
+	b.publishNote(b.offset)
 	if err := fsutil.SyncDir(b.dir); err != nil {
 		b.err = err
 		return err
@@ -640,8 +662,8 @@ func (b *badWriter) open() error {
 	return nil
 }
 
-// beginGroup starts a new journal if the previous group was already synced and
-// retired but its checkpoint has not been saved yet.
+// beginGroup publishes the journal of a new group. The previous one, if any,
+// was confirmed and its journal retired.
 func (b *badWriter) beginGroup() error {
 	if b.txnActive {
 		return nil
@@ -649,7 +671,7 @@ func (b *badWriter) beginGroup() error {
 	if b.reserve != nil && b.releaseTxn == nil {
 		b.releaseTxn = b.reserve(deadletter.TxnPath(b.path), int64(deadletter.MaxJournalBytes))
 	}
-	offset, err := deadletter.Begin(b.path, b.listExists)
+	offset, err := deadletter.Begin(b.path)
 	if err != nil {
 		b.err = err
 		return err
@@ -657,6 +679,16 @@ func (b *badWriter) beginGroup() error {
 	b.publishTxn(true)
 	b.offset, b.txnActive = offset, true
 	return nil
+}
+
+// endGroup records that the journal is gone: the group is confirmed or undone.
+func (b *badWriter) endGroup() {
+	b.publishTxn(false)
+	if b.releaseTxn != nil {
+		b.releaseTxn(0)
+		b.releaseTxn = nil
+	}
+	b.needRetire, b.txnActive = false, false
 }
 
 var badReasonReplacer = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ")
@@ -686,22 +718,24 @@ func (b *badWriter) sync() error {
 		if err := deadletter.Retire(b.path); err != nil {
 			return err
 		}
-		b.publishTxn(false)
-		if b.releaseTxn != nil {
-			b.releaseTxn(0)
-			b.releaseTxn = nil
-		}
-		b.needRetire = false
-		b.txnActive = false
+		b.endGroup()
 	}
 	return nil
 }
 
+// close releases the dead-letter file. A group that was not confirmed is undone
+// here, not left for the next attempt: that one may be in another process, long
+// after a clean stop, and meanwhile the journal would keep the operator from
+// archiving the file or going back to an older version. Nothing is lost: its
+// lines are still in the data file, beyond the checkpoint.
 func (b *badWriter) close() error {
 	var err error
 	if b.f != nil {
 		err = b.f.Close()
 		b.f = nil
+	}
+	if b.txnActive && deadletter.Resolve(b.path, true) == nil {
+		b.endGroup()
 	}
 	observed := int64(-1)
 	if info, serr := os.Stat(b.path); serr == nil {

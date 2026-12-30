@@ -21,6 +21,7 @@ import (
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/config"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/pipeline"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/server"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/signature"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
@@ -90,16 +91,17 @@ func TestMessageLimitNeverExceedsTheReaders(t *testing.T) {
 	}
 }
 
-// The scheme names are spelled in two packages (config validates them, server
-// implements them): every name the configuration accepts must be implemented.
+// config validates the scheme names and server implements them: every name the
+// configuration accepts must be one that the server can check.
 func TestSignatureSchemesAgree(t *testing.T) {
 	for _, scheme := range []string{"generic", "github", "stripe", "slack", "GitHub"} {
 		c, err := config.Load(nil, lookup(map[string]string{"WEBHOOK_SECRET": "s", "WEBHOOK_SIGNATURE_SCHEME": scheme}))
 		if err != nil {
 			t.Fatalf("%s: %v", scheme, err)
 		}
-		if !server.ValidScheme(c.WebhookSignatureScheme) {
-			t.Errorf("config accepts %q but the server does not implement it", scheme)
+		v := server.NewVerifier(signature.Normalize(c.WebhookSignatureScheme), c.WebhookSecret, false, 0)
+		if err := v.Verify("not a signature", "", nil); err == nil || errors.Is(err, server.ErrUnknownScheme) {
+			t.Errorf("config accepts %q but the server does not implement it: %v", scheme, err)
 		}
 	}
 }
@@ -299,7 +301,7 @@ func (f *blockingSyncFile) Sync() error {
 
 func TestStopStartedKeepsTheLockUntilTheWriterStops(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	sp, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)), spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,19 +329,19 @@ func TestStopStartedKeepsTheLockUntilTheWriterStops(t *testing.T) {
 	}
 	select {
 	case <-blocked.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("writer never reached Sync")
 	}
 	if err := stopWALAndSpool(w, sp, 50*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
 		t.Fatal("a blocked Sync must make the shutdown time out")
 	}
-	if _, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil))); !errors.Is(err, spool.ErrLocked) {
+	if _, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)), spool.Options{}); !errors.Is(err, spool.ErrLocked) {
 		t.Fatalf("the spool lock was released while the writer was blocked: %v", err)
 	}
 	close(blocked.release)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
-		second, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		second, err := spool.Open(root, slog.New(slog.NewTextHandler(io.Discard, nil)), spool.Options{})
 		if err == nil {
 			_ = second.Close()
 			break

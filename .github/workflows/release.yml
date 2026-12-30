@@ -5,8 +5,9 @@ name: Release
 #   - Linux (amd64, arm64) and Windows (amd64) archives plus SHA256SUMS, as a
 #     GitHub release whose notes are the tag's section of CHANGELOG.md;
 #   - a linux/amd64 + linux/arm64 image on ghcr.io with SBOM and provenance.
-# A tag with a hyphen is a pre-release: it never moves latest, 3 or 3.0.
-# macOS is not a release target: its fsync does not flush the drive cache.
+# A tag with a hyphen is a pre-release: it never moves latest nor the major and
+# minor tags.
+# macOS is not a release target: nothing here builds or tests the engine there.
 on:
   push:
     tags: ["v*.*.*"]
@@ -29,8 +30,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -54,6 +55,10 @@ jobs:
             echo "CHANGELOG.md has no section for $GITHUB_REF_NAME"
             exit 1
           fi
+          if ! grep -qE "^## ${GITHUB_REF_NAME//./\\.} — [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md; then
+            echo "the section of $GITHUB_REF_NAME in CHANGELOG.md has no release date"
+            exit 1
+          fi
 
       - name: build archives
         env:
@@ -72,7 +77,7 @@ jobs:
             if [ "$os" = windows ]; then exe=ingestor.exe; fi
             mkdir -p "dist/$name"
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "dist/$name/$exe" ./cmd/ingestor
-            cp LICENSE README.md CHANGELOG.md SECURITY.md .env.example "dist/$name/"
+            cp LICENSE README.md README.es.md CHANGELOG.md SECURITY.md .env.example "dist/$name/"
             if [ "$os" = windows ]; then
               (cd dist && zip -qr "$name.zip" "$name")
             else
@@ -105,7 +110,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: log in to ghcr.io
         env:
@@ -116,21 +121,27 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          version="${GITHUB_REF_NAME#v}"
-          tags=(--tag "$image:$version")
-          case "$version" in
-            *-*) ;;
-            *) tags+=(--tag "$image:${version%.*}" --tag "$image:${version%%.*}" --tag "$image:latest") ;;
-          esac
           docker buildx create --name release --driver docker-container --use
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --build-arg VERSION="$GITHUB_REF_NAME" \
             --build-arg REVISION="$GITHUB_SHA" \
             --provenance=mode=max --sbom=true \
-            "${tags[@]}" --push .
+            --tag "$image:${GITHUB_REF_NAME#v}" --push .
 
       - name: the published image reports its build
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
           docker run --rm "$image" version | grep -F "ingestor $GITHUB_REF_NAME (commit ${GITHUB_SHA:0:12}"
+
+      # Last: what everybody pulls by default changes only once the new image has
+      # been seen to run.
+      - name: move latest and the major and minor tags
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create \
+            --tag "$image:${version%.*}" --tag "$image:${version%%.*}" --tag "$image:latest" \
+            "$image:$version"

@@ -7,7 +7,7 @@ import (
 )
 
 // Throttle rate-limits a log line that can repeat thousands of times per
-// second, such as "message not persisted" while the disk is failing: it lets
+// second, such as "message not queued" while the disk is failing: it lets
 // one through per interval and reports how many were suppressed meanwhile, so
 // the log keeps the information without the flood.
 type Throttle struct {

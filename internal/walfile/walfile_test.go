@@ -5,24 +5,36 @@ import (
 	"time"
 )
 
-func TestParse_V1AndV2(t *testing.T) {
+func TestTimeOf(t *testing.T) {
 	when := time.Unix(1_700_000_000, 123)
-	v2 := NewName(when, 7, 4242)
-	info, ok := Parse(v2)
-	if !ok || info.Version != 2 || !info.Time.Equal(when) || info.Seq != 7 || info.PID != 4242 {
-		t.Fatalf("v2 %s = %+v, %v", v2, info, ok)
-	}
-	v1 := "ingest_4242_1700000000000000123.list"
-	info, ok = Parse(v1)
-	if !ok || info.Version != 1 || !info.Time.Equal(when) || info.PID != 4242 {
-		t.Fatalf("v1 %s = %+v, %v", v1, info, ok)
-	}
-	for _, name := range []string{"", "notes.txt", "ingest_", "ingest_a_b_c.list", "ingest_1_2_3_4.list", "ingest_1_9999999999999999999999.list"} {
-		if _, ok := Parse(name); ok {
-			t.Errorf("%q should not parse", name)
+	for _, name := range []string{
+		NewName(when, 7, 4242),
+		"ingest_4242_1700000000000000123.list", // v1
+	} {
+		if got, ok := TimeOf(name); !ok || !got.Equal(when) {
+			t.Errorf("TimeOf(%q) = %v, %v; want %v", name, got, ok, when)
 		}
 	}
-	if GCName("ingest_1_2_3.list") != "ingest_1_2_3.list.gc" {
-		t.Fatal("cleanup name")
+	for _, name := range []string{
+		"", "notes.txt", "ingest_", "ingest_.list", "v1-file.list", "ingest_1.list", "ingest_1_2",
+		"ingest_a_b_c.list", "ingest_abc_1_1.list", "ingest_1_2_x.list", "ingest_1__3.list", "ingest_1_2_3_4.list",
+		"ingest_1_+2.list", "ingest_-1_2_3.list", "ingest_1_9999999999999999999999.list", "ingest_9223372036854775808_1_1.list",
+	} {
+		if got, ok := TimeOf(name); ok {
+			t.Errorf("TimeOf(%q) = %v, but it is not the name of a WAL file", name, got)
+		}
+	}
+}
+
+func TestNewName_SortsByDate(t *testing.T) {
+	early, late := NewName(time.Unix(10, 0), 1, 99999), NewName(time.Unix(1000, 0), 1, 1)
+	if early >= late {
+		t.Fatalf("%q should sort before %q", early, late)
+	}
+}
+
+func TestGCName(t *testing.T) {
+	if got := GCName("ingest_1_2_3.list"); got != "ingest_1_2_3.list.gc" {
+		t.Fatal(got)
 	}
 }

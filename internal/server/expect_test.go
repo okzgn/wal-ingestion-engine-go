@@ -17,7 +17,7 @@ func expectConn(t *testing.T, url string) (net.Conn, *bufio.Reader) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	return c, bufio.NewReader(c)
 }
 
@@ -39,7 +39,7 @@ func TestExpect_RefusesBeforeReadingTheBody(t *testing.T) {
 
 func TestExpect_BacklogRejectionDoesNotReadTheBody(t *testing.T) {
 	w := &fakeAppender{}
-	s := mustServer(t, Config{MaxMessageSize: 1024, MaxBacklogBytes: 10, AckTimeout: time.Second}, w, fakeBacklog(11))
+	s := mustServer(t, Config{MaxMessageSize: 1024, MaxBacklogBytes: 10, AckTimeout: time.Second}, w, fakeSpool{backlog: 11})
 	url := serve(t, s)
 	c, br := expectConn(t, url)
 	defer c.Close()

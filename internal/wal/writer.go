@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,7 +28,9 @@ import (
 )
 
 var (
-	// ErrUnavailable means the disk is failing; nothing was enqueued.
+	// ErrUnavailable means the disk is failing: the message was not queued, or
+	// the commit of its batch failed. In the second case part of it may still be
+	// on the disk, and even be delivered, but it must not count as stored.
 	ErrUnavailable = errors.New("wal: unavailable")
 	// ErrOverloaded means the admission limits were hit; nothing was enqueued.
 	ErrOverloaded = errors.New("wal: overloaded")
@@ -44,6 +47,9 @@ var (
 	// ErrTooLarge is returned for a framed payload larger than MAX_BATCH_BYTES;
 	// nothing was enqueued.
 	ErrTooLarge = errors.New("wal: payload exceeds the batch byte limit")
+	// ErrDiskLow means storing the message would leave less than MinFree on the
+	// filesystem; nothing was written.
+	ErrDiskLow = errors.New("wal: not enough free disk space")
 )
 
 // MaxBatchBytesLimit bounds the single batch buffer. It mirrors
@@ -61,23 +67,16 @@ type File interface {
 // Opener creates a new, empty append-only file.
 type Opener func(path string) (File, error)
 
-// Handoff receives each closed file that holds data. It is called from a
-// dedicated goroutine, one file at a time, in rotation order.
+// Handoff receives each closed file that holds data.
 type Handoff interface {
-	Ready(path string)
-}
-
-// SizedHandoff is the optional richer handoff: the writer already knows the
-// size, so the spool can register the file before any filesystem operation.
-type SizedHandoff interface {
-	ReadySized(path string, size int64)
-}
-
-// HandoffRegistrar is implemented by a spool that wants the closed file in its
-// backlog registry before the writer queues the handoff. Register must be
-// in-memory only; ReadySized performs the filesystem transition later.
-type HandoffRegistrar interface {
-	Register(path string, size int64) bool
+	// Register puts the file in the backlog. The writer calls it before anything
+	// else happens to the file, and waits for it: it must not touch the disk.
+	// since is when the first message was written, which may be long after the
+	// file was opened. It reports false if the file was registered already.
+	Register(path string, size int64, since time.Time) bool
+	// Ready moves the file on to the workers. It is called from a dedicated
+	// goroutine, one file at a time, in rotation order.
+	Ready(path string, size int64)
 }
 
 // Config tunes the writer. Zero values get sensible defaults in New.
@@ -92,6 +91,14 @@ type Config struct {
 	Linger           time.Duration // optional wait to gather a larger batch (0 = commit asap)
 	RetryMin         time.Duration // degraded-mode reopen backoff, first delay
 	RetryMax         time.Duration // degraded-mode reopen backoff, cap
+
+	// MinFree is the free space the log always leaves on its filesystem (0 = no
+	// limit). A log that takes the last byte leaves no room for the checkpoints
+	// and dead letters without which the workers cannot remove its own files.
+	MinFree int64
+	// FreeSpace measures the filesystem of a directory; tests inject values.
+	FreeSpace  func(dir string) (int64, error)
+	SpaceCheck time.Duration // how often it is measured (default 1s)
 
 	Open    Opener
 	Handoff Handoff
@@ -125,6 +132,12 @@ func (c *Config) defaults() {
 	}
 	if c.RetryMax <= 0 {
 		c.RetryMax = 30 * time.Second
+	}
+	if c.FreeSpace == nil {
+		c.FreeSpace = fsutil.FreeSpace
+	}
+	if c.SpaceCheck <= 0 {
+		c.SpaceCheck = time.Second
 	}
 	if c.Open == nil {
 		c.Open = openOS
@@ -161,14 +174,6 @@ type Receipt struct {
 }
 
 func newReceipt() *Receipt { return &Receipt{done: make(chan struct{})} }
-
-// NewReceipt returns an already resolved receipt. It is intended for tests and
-// embedders that provide their own Appender.
-func NewReceipt(err error) *Receipt {
-	r := newReceipt()
-	r.resolve(err)
-	return r
-}
 
 func (r *Receipt) resolve(err error) {
 	r.once.Do(func() {
@@ -222,6 +227,7 @@ type Writer struct {
 	stopped  chan struct{}
 	closing  atomic.Bool
 	healthy  atomic.Bool
+	diskLow  atomic.Bool
 	inflight atomic.Int64
 	closeMu  sync.Once
 	admitMu  sync.Mutex // closing and publishing share this exclusion point
@@ -235,12 +241,15 @@ type Writer struct {
 	// Owned by the run goroutine.
 	f         File
 	path      string
-	fileBytes int64 // bytes written to the current file (synced after every commit)
+	fileBytes int64     // bytes written to the current file (synced after every commit)
+	since     time.Time // when its first message was written
 	seq       uint64
 	rotTimer  *time.Timer
 	batch     []byte
 	acks      []job
 	pending   *job
+	free      int64 // last measured free space, minus what was written since
+	blind     bool  // it cannot be measured
 }
 
 // New opens the first file synchronously (failing fast on a bad directory) and
@@ -253,9 +262,6 @@ func New(cfg Config) (*Writer, error) {
 		return nil, fmt.Errorf("wal: MAX_BATCH_BYTES %d exceeds %d", cfg.MaxBatchBytes, MaxBatchBytesLimit)
 	}
 	cfg.defaults()
-	if cfg.MaxBatchBytes > MaxBatchBytesLimit {
-		return nil, fmt.Errorf("wal: MAX_BATCH_BYTES %d exceeds %d", cfg.MaxBatchBytes, MaxBatchBytesLimit)
-	}
 	w := &Writer{
 		cfg:         cfg,
 		log:         cfg.Logger,
@@ -273,6 +279,7 @@ func New(cfg Config) (*Writer, error) {
 	}
 	w.healthy.Store(true)
 	w.met.Degraded.Set(0)
+	w.checkSpace()
 	go w.handoffLoop()
 	go w.run()
 	return w, nil
@@ -280,6 +287,10 @@ func New(cfg Config) (*Writer, error) {
 
 // Healthy reports whether the writer can currently persist data.
 func (w *Writer) Healthy() bool { return w.healthy.Load() && !w.closing.Load() }
+
+// DiskLow reports whether messages are being refused because the filesystem
+// has less than MinFree available.
+func (w *Writer) DiskLow() bool { return w.diskLow.Load() }
 
 // Done is closed once the writer goroutine has committed, closed and handed
 // off the active file. It may close after Close's context has expired.
@@ -318,6 +329,10 @@ func (w *Writer) Submit(ctx context.Context, payload []byte) (*Receipt, error) {
 		w.release(size)
 		return nil, ErrUnavailable
 	}
+	if w.diskLow.Load() {
+		w.release(size)
+		return nil, ErrDiskLow
+	}
 	if ctx.Err() != nil {
 		w.release(size)
 		return nil, ErrAckNotQueued
@@ -329,16 +344,6 @@ func (w *Writer) Submit(ctx context.Context, payload []byte) (*Receipt, error) {
 		w.release(size)
 		return nil, ErrOverloaded
 	}
-}
-
-// Append is the blocking convenience API: Submit followed by waiting for the
-// receipt. payload may be reused as soon as Append returns.
-func (w *Writer) Append(ctx context.Context, payload []byte) error {
-	rec, err := w.Submit(ctx, payload)
-	if err != nil {
-		return err
-	}
-	return rec.Wait(ctx)
 }
 
 func (w *Writer) reserve(size int64) error {
@@ -389,6 +394,10 @@ func (w *Writer) run() {
 	retryTimer.Stop()
 	defer retryTimer.Stop()
 	armed := false
+	// While the disk is low nothing is committed, so only this ticker can notice
+	// that there is room again. It also keeps the gauge fresh.
+	space := time.NewTicker(w.cfg.SpaceCheck)
+	defer space.Stop()
 
 	for {
 		if w.f == nil {
@@ -404,14 +413,16 @@ func (w *Writer) run() {
 			case <-retryTimer.C:
 				armed = false
 				if err := w.openFile(); err != nil {
-					w.log.Warn("wal still degraded", "err", err, "retry_in", retry)
 					retry = backoff.Next(retry, w.cfg.RetryMax)
+					w.log.Warn("wal still degraded", "err", err, "retry_in", retry)
 					continue
 				}
 				w.log.Info("wal recovered")
 				retry = w.cfg.RetryMin
 				w.healthy.Store(true)
 				w.met.Degraded.Set(0)
+			case <-space.C:
+				w.checkSpace()
 			case <-w.quit:
 				w.failQueued(ErrClosed)
 				return
@@ -435,6 +446,8 @@ func (w *Writer) run() {
 			} else {
 				w.rotTimer.Reset(w.cfg.RotationInterval)
 			}
+		case <-space.C:
+			w.checkSpace()
 		case <-w.quit:
 			w.drain()
 			w.finalize()
@@ -450,11 +463,7 @@ func (w *Writer) handoffLoop() {
 		if w.cfg.Handoff == nil {
 			continue
 		}
-		if h, ok := w.cfg.Handoff.(SizedHandoff); ok {
-			h.ReadySized(f.path, f.size)
-			continue
-		}
-		w.cfg.Handoff.Ready(f.path)
+		w.cfg.Handoff.Ready(f.path, f.size)
 	}
 }
 
@@ -501,9 +510,7 @@ func (w *Writer) commitFrom(first job) {
 			break
 		}
 	}
-	if len(w.acks) > 0 {
-		w.commit()
-	}
+	w.commit()
 }
 
 func (w *Writer) canAdd(j job) bool {
@@ -534,8 +541,12 @@ func (w *Writer) add(j job) {
 // commit writes and syncs the pending batch, then acknowledges every job with
 // the real outcome.
 func (w *Writer) commit() {
-	if len(w.acks) == 0 {
+	if !w.roomFor(int64(len(w.batch))) {
+		w.resolveAll(ErrDiskLow)
 		return
+	}
+	if w.fileBytes == 0 {
+		w.since = w.cfg.Now()
 	}
 	start := time.Now()
 	n, err := w.f.Write(w.batch)
@@ -547,6 +558,7 @@ func (w *Writer) commit() {
 	}
 	w.met.FsyncMicros.Add(time.Since(start).Microseconds())
 	w.met.FsyncCount.Add(1)
+	w.free -= int64(n)
 
 	if err != nil {
 		w.log.Error("wal commit failed; entering degraded mode", "err", err, "messages", len(w.acks))
@@ -567,6 +579,64 @@ func (w *Writer) commit() {
 	if w.fileBytes >= w.cfg.MaxFileSize {
 		w.rotate()
 	}
+}
+
+// measureSpace updates the free space of the filesystem of the log.
+func (w *Writer) measureSpace() {
+	free, err := w.cfg.FreeSpace(w.cfg.Dir)
+	if err != nil {
+		if !w.blind {
+			w.log.Warn("cannot measure the free disk space; MIN_FREE_BYTES has no effect", "err", err)
+		}
+		w.blind = true
+		w.free = math.MaxInt64 // not knowing is not being full: the write will tell
+		w.met.DiskFreeBytes.Set(-1)
+		return
+	}
+	w.blind = false
+	w.free = free
+	w.met.DiskFreeBytes.Set(free)
+}
+
+// roomFor reports whether a batch of size bytes leaves MinFree on the disk. A
+// measurement for every batch would be felt (0.3 ms on Windows), so between two
+// periodic ones the log only discounts what it writes, and measures again
+// before it says no: delivered files may have been removed meanwhile.
+func (w *Writer) roomFor(size int64) bool {
+	if w.cfg.MinFree <= 0 || w.free-size >= w.cfg.MinFree {
+		return true
+	}
+	w.measureSpace()
+	if w.free-size >= w.cfg.MinFree {
+		return true
+	}
+	w.setDiskLow(true)
+	return false
+}
+
+// checkSpace is the periodic measurement, and the only one that ends the low
+// state: it takes room for a whole batch, so the state does not flap with every
+// message.
+func (w *Writer) checkSpace() {
+	w.measureSpace()
+	need := w.cfg.MinFree
+	if w.diskLow.Load() {
+		need += w.cfg.MaxBatchBytes
+	}
+	w.setDiskLow(w.cfg.MinFree > 0 && w.free < need)
+}
+
+func (w *Writer) setDiskLow(low bool) {
+	if w.diskLow.Swap(low) == low {
+		return
+	}
+	if low {
+		w.met.DiskLow.Set(1)
+		w.log.Error("disk almost full; refusing messages until there is room", "free_bytes", w.free, "min_free_bytes", w.cfg.MinFree)
+		return
+	}
+	w.met.DiskLow.Set(0)
+	w.log.Info("disk space available again; accepting messages")
 }
 
 func (w *Writer) resolveAll(err error) {
@@ -596,9 +666,7 @@ func (w *Writer) dropPending(err error) {
 	w.resolve(j, err)
 }
 
-// degrade abandons the current file after a disk error. Whatever complete lines
-// it holds are handed over; the (possibly torn) tail is dealt with by the
-// processor. The writer then retries opening a new file with backoff.
+// markDegraded makes new messages be refused at once, until a new file opens.
 func (w *Writer) markDegraded() {
 	w.admitMu.Lock()
 	w.healthy.Store(false)
@@ -606,6 +674,10 @@ func (w *Writer) markDegraded() {
 	w.met.Degraded.Set(1)
 }
 
+// degrade abandons the current file after a commit that wrote some bytes and
+// failed. It cuts them off when the disk lets it; whatever the file holds then is
+// handed over, and the processor deals with a torn tail. The writer goes on to
+// retry opening a new file with backoff.
 func (w *Writer) degrade(written int) {
 	w.rotTimer.Stop()
 	w.failQueued(ErrUnavailable)
@@ -659,8 +731,8 @@ func (w *Writer) closeCurrent() {
 	w.met.FilesRotated.Add(1)
 	// Register before the channel send: a full/slow handoff channel must not
 	// hide rotated files from backlog, readiness or MAX_BACKLOG_BYTES.
-	if h, ok := w.cfg.Handoff.(HandoffRegistrar); ok {
-		h.Register(path, size)
+	if w.cfg.Handoff != nil {
+		w.cfg.Handoff.Register(path, size, w.since)
 	}
 	w.handoff <- handoffFile{path: path, size: size}
 }

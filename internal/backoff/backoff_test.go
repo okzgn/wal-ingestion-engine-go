@@ -5,6 +5,18 @@ import (
 	"time"
 )
 
+func TestDelay_IsBoundedAndGrows(t *testing.T) {
+	const base, limit = 100 * time.Millisecond, time.Second
+	for attempt := 1; attempt <= 12; attempt++ {
+		step := min(base<<(attempt-1), limit)
+		for range 50 {
+			if d := Delay(attempt, base, limit); d < step/2 || d > step {
+				t.Fatalf("attempt %d: delay %s outside [%s, %s]", attempt, d, step/2, step)
+			}
+		}
+	}
+}
+
 func TestDelay_BoundsAndSaturation(t *testing.T) {
 	if got := Delay(1, time.Nanosecond, time.Nanosecond); got < 0 || got > time.Nanosecond {
 		t.Fatalf("1ns delay = %v", got)

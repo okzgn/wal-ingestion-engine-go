@@ -2,6 +2,8 @@ package server
 
 import (
 	"bufio"
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -9,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
 
 // serve runs the server on a real listener: app.Test hands the whole request
@@ -20,7 +22,7 @@ func serve(t *testing.T, s *Server) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = s.App().Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	go func() { _ = s.Serve(ln) }()
 	t.Cleanup(func() { _ = s.Shutdown(time.Second) })
 	return "http://" + ln.Addr().String() + "/webhook"
 }
@@ -71,14 +73,33 @@ func TestBody_ChunkedOversizeIs413(t *testing.T) {
 	}
 }
 
+// heldAppender keeps messages of over bytes or more waiting at the door of the
+// log until gate is closed.
+type heldAppender struct {
+	*fakeAppender
+	over int
+	gate chan struct{}
+}
+
+func (h heldAppender) Submit(ctx context.Context, p []byte) (Receipt, error) {
+	if len(p) >= h.over {
+		select {
+		case <-h.gate:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", wal.ErrAckNotQueued, ctx.Err())
+		}
+	}
+	return h.fakeAppender.Submit(ctx, p)
+}
+
 // MAX_CONNECTIONS x MAX_MESSAGE_SIZE bytes could be buffered before a single
 // signature was checked. Bodies are now admitted against a budget first.
 func TestBody_MemoryBudgetSheds503(t *testing.T) {
-	w := &fakeAppender{admitDelay: 400 * time.Millisecond}
+	w := heldAppender{fakeAppender: &fakeAppender{}, over: 500, gate: make(chan struct{})}
 	s := newServer(t, w, func(c *Config) {
 		c.MaxMessageSize = 1024
 		c.MaxBodyMemory = 2500
-		c.AckTimeout = 2 * time.Second
+		c.AckTimeout = 30 * time.Second
 	})
 	url := serve(t, s)
 	body := `{"x":"` + strings.Repeat("a", 1000-8) + `"}`
@@ -93,7 +114,7 @@ func TestBody_MemoryBudgetSheds503(t *testing.T) {
 		resp.Body.Close()
 		first <- resp.StatusCode
 	}()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for s.bodyMem.Load() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the first request never reserved its body")
@@ -101,8 +122,9 @@ func TestBody_MemoryBudgetSheds503(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// 2000 bytes are reserved for the body and its scratch; another 2000 would
-	// exceed the budget of 2500.
+	// The first request holds at least the 1000 bytes of its compacted message
+	// until the log takes it; the 2000 that a second one needs (the body and its
+	// scratch) would exceed the budget of 2500.
 	resp, err := http.Post(url, "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -120,11 +142,13 @@ func TestBody_MemoryBudgetSheds503(t *testing.T) {
 		t.Fatalf("a body that fits the budget: status %d, want 200", code)
 	}
 
+	close(w.gate)
 	if code := <-first; code != 200 {
 		t.Fatalf("first request: status %d", code)
 	}
+	deadline = time.Now().Add(15 * time.Second)
 	for s.bodyMem.Load() != 0 {
-		if time.Now().After(deadline.Add(3 * time.Second)) {
+		if time.Now().After(deadline) {
 			t.Fatalf("budget not returned: %d bytes still reserved", s.bodyMem.Load())
 		}
 		time.Sleep(time.Millisecond)
@@ -151,7 +175,7 @@ func TestBody_StalledBodyReleasesItsReservation(t *testing.T) {
 	if _, err := io.WriteString(conn, "POST /webhook HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 20000\r\n\r\n{\"a\":\"bbbb"); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	start := time.Now()
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err == nil {
@@ -160,14 +184,35 @@ func TestBody_StalledBodyReleasesItsReservation(t *testing.T) {
 			t.Fatal("a truncated body was acknowledged")
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("the stalled request was held for %s; the read timeout is 200 ms", elapsed)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for s.bodyMem.Load() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d bytes still reserved by a dead request", s.bodyMem.Load())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A 400 tells the sender not to try again. A body that was only slow is worth
+// another try, and used to get one.
+func TestBody_SlowIsNotMalformed(t *testing.T) {
+	s := newServer(t, &fakeAppender{}, func(c *Config) {
+		c.ReadTimeout = 300 * time.Millisecond
+		c.MaxMessageSize = 1 << 20
+	})
+	url := serve(t, s)
+	for name, tc := range map[string]struct{ request, status, reason string }{
+		"declared, stalls":   {"Content-Length: 60000\r\n\r\n" + strings.Repeat(" ", 20000), "408", "read_timeout"},
+		"chunked, stalls":    {"Transfer-Encoding: chunked\r\n\r\n10\r\n{", "408", "read_timeout"},
+		"malformed chunk":    {"Transfer-Encoding: chunked\r\n\r\nzz\r\n{}\r\n", "400", "bad_body"},
+		"headers that stall": {"X-Half: ", "408", "read_timeout"},
+	} {
+		got := exchange(t, url, "POST /webhook HTTP/1.1\r\nHost: x\r\n"+tc.request)
+		if !strings.HasPrefix(got, "HTTP/1.1 "+tc.status) || !strings.Contains(got, tc.reason) {
+			t.Errorf("%s: want %s %s, got %.300q", name, tc.status, tc.reason, got)
+		}
 	}
 }

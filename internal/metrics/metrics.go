@@ -1,6 +1,6 @@
 // Package metrics holds one engine instance's counters. A Metrics is created
-// per process and injected into the server, WAL, spool, pipeline and admin
-// endpoints; it never registers anything in the global expvar registry, so two
+// per process and injected into the server, the WAL, the pipeline and the admin
+// listener; it never registers anything in the global expvar registry, so two
 // engine instances in one test process cannot overwrite each other's values.
 package metrics
 
@@ -26,7 +26,8 @@ type FailedStats struct {
 	At    time.Time
 }
 
-// Metrics is the set of engine series of one instance.
+// Metrics is the set of counters and gauges of one instance. The backlog and
+// failed/ are not here: the spool measures them, and /debug/vars asks it.
 type Metrics struct {
 	Accepted expvar.Int
 	Rejected expvar.Map
@@ -41,15 +42,8 @@ type Metrics struct {
 	BatchCount    expvar.Int
 	FilesRotated  expvar.Int
 	Degraded      expvar.Int
-
-	BacklogFiles            expvar.Int
-	BacklogBytes            expvar.Int
-	HandoffPending          expvar.Int
-	HandoffPendingBytes     expvar.Int
-	BacklogUnknownTimeFiles expvar.Int
-	BacklogOldestSeconds    expvar.Float
-	FailedBytes             expvar.Int
-	FailedSizeKnown         expvar.Int
+	DiskFreeBytes expvar.Int // -1 when it cannot be measured
+	DiskLow       expvar.Int
 
 	Delivered    expvar.Int
 	Retried      expvar.Int
@@ -78,26 +72,6 @@ func New() *Metrics {
 // Reject records a rejected request.
 func (m *Metrics) Reject(reason string) { m.Rejected.Add(reason, 1) }
 
-// SetBacklog publishes one consistent backlog snapshot.
-func (m *Metrics) SetBacklog(s BacklogStats) {
-	m.BacklogFiles.Set(s.Files)
-	m.BacklogBytes.Set(s.Bytes)
-	m.HandoffPending.Set(s.HandoffPending)
-	m.HandoffPendingBytes.Set(s.HandoffPendingBytes)
-	m.BacklogUnknownTimeFiles.Set(s.UnknownTimeFiles)
-	m.BacklogOldestSeconds.Set(s.OldestSeconds)
-}
-
-// SetFailed publishes one failed/ snapshot.
-func (m *Metrics) SetFailed(s FailedStats) {
-	m.FailedBytes.Set(s.Bytes)
-	if s.Known {
-		m.FailedSizeKnown.Set(1)
-	} else {
-		m.FailedSizeKnown.Set(0)
-	}
-}
-
 // Snapshot returns every series of this instance in a stable order.
 func (m *Metrics) Snapshot() []expvar.KeyValue {
 	pairs := []struct {
@@ -115,14 +89,8 @@ func (m *Metrics) Snapshot() []expvar.KeyValue {
 		{"batch_count", &m.BatchCount},
 		{"files_rotated", &m.FilesRotated},
 		{"degraded", &m.Degraded},
-		{"backlog_files", &m.BacklogFiles},
-		{"backlog_bytes", &m.BacklogBytes},
-		{"handoff_pending", &m.HandoffPending},
-		{"handoff_pending_bytes", &m.HandoffPendingBytes},
-		{"backlog_unknown_time_files", &m.BacklogUnknownTimeFiles},
-		{"backlog_oldest_seconds", &m.BacklogOldestSeconds},
-		{"failed_bytes", &m.FailedBytes},
-		{"failed_size_known", &m.FailedSizeKnown},
+		{"disk_free_bytes", &m.DiskFreeBytes},
+		{"disk_low", &m.DiskLow},
 		{"delivered", &m.Delivered},
 		{"retried", &m.Retried},
 		{"dead_lettered", &m.DeadLettered},

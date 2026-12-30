@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -25,7 +26,6 @@ const failedStale = 15 * time.Second
 type failedTracker struct {
 	dir   string
 	every time.Duration
-	met   *metrics.Metrics
 	log   *slog.Logger
 	now   func() time.Time
 
@@ -42,9 +42,9 @@ type failedTracker struct {
 	snap atomic.Pointer[metrics.FailedStats]
 }
 
-func newFailedTracker(dir string, met *metrics.Metrics, log *slog.Logger) *failedTracker {
+func newFailedTracker(dir string, log *slog.Logger) *failedTracker {
 	return &failedTracker{
-		dir: dir, every: 5 * time.Second, met: met, log: log, now: time.Now,
+		dir: dir, every: 5 * time.Second, log: log, now: time.Now,
 		scanned: map[string]int64{}, overrides: map[string]int64{},
 		active: map[string]int{}, version: map[string]uint64{},
 	}
@@ -58,12 +58,7 @@ func (f *failedTracker) scan() error {
 	defer f.scanMu.Unlock()
 	f.mu.Lock()
 	scanSeq := f.seq
-	activeAtStart := make(map[string]bool, len(f.active))
-	for path, n := range f.active {
-		if n > 0 {
-			activeAtStart[path] = true
-		}
-	}
+	activeAtStart := maps.Clone(f.active)
 	f.mu.Unlock()
 
 	entries, err := os.ReadDir(f.dir)
@@ -96,7 +91,7 @@ func (f *failedTracker) scan() error {
 	f.total = total
 	f.scanned = sizes
 	for path := range f.overrides {
-		if activeAtStart[path] || f.version[path] > scanSeq {
+		if activeAtStart[path] > 0 || f.version[path] > scanSeq {
 			// A mutation was in progress when the scan started or changed
 			// while it ran; the scan may have read a partial file. Keep the
 			// engine's value until the next full scan.
@@ -105,11 +100,6 @@ func (f *failedTracker) scan() error {
 		}
 		delete(f.overrides, path)
 		delete(f.version, path)
-	}
-	for path, n := range f.active {
-		if n <= 0 {
-			delete(f.active, path)
-		}
 	}
 	f.lastGood = f.now()
 	f.publishLocked()
@@ -193,16 +183,15 @@ func (f *failedTracker) Reserve(path string, size int64) func(observed int64) {
 	}
 }
 
-// Observe publishes the size of an engine write that has completed.
-func (f *failedTracker) Observe(path string, size int64) {
+// Note publishes the size of a file as the engine writes it.
+func (f *failedTracker) Note(path string, size int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.setOverrideLocked(path, size)
 }
 
-// Note is the legacy observation entry point.
-func (f *failedTracker) Note(path string, size int64) { f.Observe(path, size) }
-
+// Stats returns the last snapshot. Its size is unknown until the first complete
+// scan, and again once no scan has succeeded for failedStale.
 func (f *failedTracker) Stats() metrics.FailedStats {
 	s := f.snap.Load()
 	if s == nil {
@@ -215,13 +204,7 @@ func (f *failedTracker) Stats() metrics.FailedStats {
 	return out
 }
 
-func (f *failedTracker) Bytes() int64 { return f.Stats().Bytes }
-
-func (f *failedTracker) Known() bool { return f.Stats().Known }
-
 // publishLocked publishes the running total. Callers hold f.mu.
 func (f *failedTracker) publishLocked() {
-	s := &metrics.FailedStats{Bytes: max(f.total, 0), Known: !f.lastGood.IsZero(), At: f.lastGood}
-	f.snap.Store(s)
-	f.met.SetFailed(*s)
+	f.snap.Store(&metrics.FailedStats{Bytes: max(f.total, 0), Known: !f.lastGood.IsZero(), At: f.lastGood})
 }

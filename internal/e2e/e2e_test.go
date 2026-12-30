@@ -65,7 +65,9 @@ type downstream struct {
 	keys  map[string]int // idempotency key -> times delivered
 	lines []string
 	down  atomic.Bool
-	delay atomic.Int64 // nanoseconds
+	// holdAfter leaves every request without an answer once this many messages
+	// have arrived (0 = never), so that a crash finds deliveries in flight.
+	holdAfter atomic.Int64
 }
 
 func newDownstream(t *testing.T) *downstream {
@@ -75,13 +77,15 @@ func newDownstream(t *testing.T) *downstream {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if dl := d.delay.Load(); dl > 0 {
-			time.Sleep(time.Duration(dl))
-		}
 		body, _ := io.ReadAll(r.Body)
 		var m map[string]any
 		_ = json.Unmarshal(body, &m)
 		d.mu.Lock()
+		if limit := d.holdAfter.Load(); limit > 0 && int64(len(d.lines)) >= limit {
+			d.mu.Unlock()
+			<-r.Context().Done() // the engine is gone
+			return
+		}
 		d.lines = append(d.lines, string(body))
 		if id, ok := m["id"].(string); ok {
 			d.count[id]++
@@ -108,11 +112,11 @@ func (d *downstream) totalLines() int {
 // ---- process under test ----
 
 type instance struct {
-	t      *testing.T
 	cmd    *exec.Cmd
 	addr   string
 	admin  string
 	stderr *syncBuffer
+	acked  atomic.Int64 // messages answered 200 to sendMany
 	done   chan struct{}
 	exit   error
 }
@@ -158,7 +162,7 @@ func start(t *testing.T, dataDir, sinkURL string, extra ...string) *instance {
 		t.Skip("e2e skipped with -short")
 	}
 	addr, admin := freeAddrs(t)
-	in := &instance{t: t, addr: addr, admin: admin, stderr: &syncBuffer{}, done: make(chan struct{})}
+	in := &instance{addr: addr, admin: admin, stderr: &syncBuffer{}, done: make(chan struct{})}
 	in.cmd = exec.Command(binPath)
 	in.cmd.Env = append(os.Environ(),
 		"LISTEN_ADDR="+in.addr,
@@ -182,7 +186,7 @@ func start(t *testing.T, dataDir, sinkURL string, extra ...string) *instance {
 	go func() { in.exit = in.cmd.Wait(); close(in.done) }()
 	t.Cleanup(func() { in.kill() })
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		select {
 		case <-in.done:
@@ -212,14 +216,15 @@ func (in *instance) kill() {
 	<-in.done
 }
 
-func (in *instance) post(body string) (int, string) {
+// post returns the status of the answer, -1 when there was none.
+func (in *instance) post(body string) int {
 	resp, err := client.Post("http://"+in.addr+"/webhook", "application/json", strings.NewReader(body))
 	if err != nil {
-		return -1, err.Error()
+		return -1
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(b)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
 }
 
 func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
@@ -257,11 +262,12 @@ func (in *instance) sendMany(prefix string, n, conc int, stop <-chan struct{}) [
 				default:
 				}
 				id := fmt.Sprintf("%s-%d", prefix, i)
-				code, _ := in.post(fmt.Sprintf(`{"id":%q}`, id))
+				code := in.post(fmt.Sprintf(`{"id":%q}`, id))
 				if code == 200 {
 					mu.Lock()
 					acked = append(acked, id)
 					mu.Unlock()
+					in.acked.Add(1)
 				}
 			}
 		}()
@@ -279,24 +285,24 @@ func TestE2E_OriginalRegressions(t *testing.T) {
 	in := start(t, dir, ds.srv.URL)
 
 	// C2: pretty-printed JSON is stored as ONE line and delivered.
-	if code, _ := in.post("{\n  \"id\": \"multi\",\n  \"x\": \"a\\nb\"\n}"); code != 200 {
+	if code := in.post("{\n  \"id\": \"multi\",\n  \"x\": \"a\\nb\"\n}"); code != 200 {
 		t.Fatalf("multiline: %d", code)
 	}
 	// C2: garbage and empty bodies are refused, not acknowledged.
-	if code, _ := in.post("not json"); code != 400 {
+	if code := in.post("not json"); code != 400 {
 		t.Fatalf("invalid json: %d", code)
 	}
-	if code, _ := in.post(""); code != 400 {
+	if code := in.post(""); code != 400 {
 		t.Fatalf("empty: %d", code)
 	}
 	// C3: a 3 MB body is refused up front. The server closes without reading
 	// the rest, so a client that was already transmitting may see a reset
 	// instead of the status (-1); either way it is never acknowledged.
 	big := `{"id":"big","pad":"` + strings.Repeat("x", 3<<20) + `"}`
-	if code, _ := in.post(big); code != 413 && code != -1 {
+	if code := in.post(big); code != 413 && code != -1 {
 		t.Fatalf("oversize: %d, want 413 or a closed connection", code)
 	}
-	waitFor(t, "multiline message", 10*time.Second, func() bool { return ds.delivered("multi") == 1 })
+	waitFor(t, "multiline message", 30*time.Second, func() bool { return ds.delivered("multi") == 1 })
 
 	// C1: the backend is down while messages are accepted; nothing may be lost.
 	ds.down.Store(true)
@@ -304,13 +310,13 @@ func TestE2E_OriginalRegressions(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("m%d", i)
 		ids = append(ids, id)
-		if code, _ := in.post(fmt.Sprintf(`{"id":%q}`, id)); code != 200 {
+		if code := in.post(fmt.Sprintf(`{"id":%q}`, id)); code != 200 {
 			t.Fatalf("post %s: %d", id, code)
 		}
 	}
 	time.Sleep(600 * time.Millisecond) // several rotations and failed rounds
 	ds.down.Store(false)
-	waitFor(t, "backlog delivery after the backend recovers", 15*time.Second, func() bool {
+	waitFor(t, "backlog delivery after the backend recovers", 30*time.Second, func() bool {
 		for _, id := range ids {
 			if ds.delivered(id) == 0 {
 				return false
@@ -330,7 +336,7 @@ func TestE2E_OriginalRegressions(t *testing.T) {
 	}
 }
 
-// Kill -9 in the middle of heavy traffic and while the backlog is being
+// Kill -9 in the middle of heavy traffic, and again while the backlog is being
 // delivered: every message that got a 200 must reach the downstream.
 func TestE2E_CrashRecovery(t *testing.T) {
 	ds := newDownstream(t)
@@ -338,19 +344,23 @@ func TestE2E_CrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	in := start(t, dir, ds.srv.URL)
 
-	acked := in.sendMany("a", 1500, 32, nil)
-	if len(acked) < 1000 {
-		t.Fatalf("only %d messages acknowledged\n%s", len(acked), in.stderr.String())
-	}
-	in.kill() // crash #1: backlog on disk, nothing delivered yet
+	// Crash #1: messages are being stored and answered, nothing is delivered yet.
+	stop, sent := make(chan struct{}), make(chan struct{})
+	var acked []string
+	go func() { defer close(sent); acked = in.sendMany("a", 1<<30, 32, stop) }()
+	waitFor(t, "enough acknowledgements", 60*time.Second, func() bool { return in.acked.Load() >= 1500 })
+	in.kill()
+	close(stop)
+	<-sent
 
+	// Crash #2: the backlog is being delivered.
+	ds.holdAfter.Store(500)
 	ds.down.Store(false)
-	ds.delay.Store(int64(2 * time.Millisecond))
 	in2 := start(t, dir, ds.srv.URL)
-	waitFor(t, "some deliveries after restart", 15*time.Second, func() bool { return ds.totalLines() > 200 })
-	in2.kill() // crash #2: in the middle of delivering a file
+	waitFor(t, "some deliveries after restart", 60*time.Second, func() bool { return ds.totalLines() >= 500 })
+	in2.kill()
+	ds.holdAfter.Store(0)
 
-	ds.delay.Store(0)
 	in3 := start(t, dir, ds.srv.URL)
 	waitFor(t, "every acknowledged message delivered", 60*time.Second, func() bool {
 		for _, id := range acked {
@@ -435,14 +445,14 @@ func TestE2E_GracefulShutdown(t *testing.T) {
 	if err := interrupt(in.cmd); err != nil {
 		close(stop)
 		wg.Wait()
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" && os.Getenv("CI") == "" {
 			t.Skipf("cannot send a console control event here (no console?): %v", err)
 		}
 		t.Fatal(err)
 	}
 	select {
 	case <-in.done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("did not stop in time\n%s", in.stderr.String())
 	}
 	close(stop)

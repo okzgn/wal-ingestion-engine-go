@@ -29,10 +29,11 @@ func winPath(p string) (string, error) {
 	return `\\?\` + abs, nil
 }
 
-// moveFileEx is the only rename primitive used on Windows. There is no
-// os.Rename fallback: that fallback is not written through and would silently
-// weaken the durability guarantee.
-func moveFileEx(oldPath, newPath string, flags uint32) error {
+// renameNoReplace moves oldPath to newPath without overwriting it. It is the
+// only rename primitive used on Windows. There is no os.Rename fallback: that
+// fallback is not written through and would silently weaken the durability
+// guarantee.
+func renameNoReplace(oldPath, newPath string) error {
 	from, err := winPath(oldPath)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: err}
@@ -49,25 +50,17 @@ func moveFileEx(oldPath, newPath string, flags uint32) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: err}
 	}
-	if err := windows.MoveFileEx(fromp, top, flags|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	if err := windows.MoveFileEx(fromp, top, windows.MOVEFILE_WRITE_THROUGH); err != nil {
 		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: err}
 	}
 	return nil
 }
 
-// rename moves oldPath to newPath, replacing an existing destination.
-func rename(oldPath, newPath string) error {
-	return moveFileEx(oldPath, newPath, windows.MOVEFILE_REPLACE_EXISTING)
-}
-
-// renameNoReplace moves oldPath to newPath without overwriting it.
-func renameNoReplace(oldPath, newPath string) error {
-	return moveFileEx(oldPath, newPath, 0)
-}
-
 // createDurable publishes the new name from a reserved temporary file in the
 // same directory: create, sync, close, rename write-through without replacing,
-// then reopen for append without O_CREATE.
+// then reopen without O_CREATE. Not with O_APPEND either: Windows denies such a
+// handle the right to truncate, which the log needs after a failed commit. The
+// file is empty and has one writer, so its writes are appends anyway.
 func createDurable(path string, perm os.FileMode) (*os.File, error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".wal-*")
@@ -93,7 +86,7 @@ func createDurable(path string, perm os.FileMode) (*os.File, error) {
 		_ = os.Remove(tmpName)
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, perm) //nolint:gosec // G304: path is a freshly published spool file
+	f, err := os.OpenFile(path, os.O_WRONLY, perm) //nolint:gosec // G304: path is a freshly published spool file
 	if err != nil {
 		_ = os.Remove(path)
 		return nil, err
@@ -102,14 +95,23 @@ func createDurable(path string, perm os.FileMode) (*os.File, error) {
 }
 
 // retire renames the entry write-through to an inactive name, which is the
-// durability barrier Windows offers; the old name then no longer exists.
+// durability barrier Windows offers; the old name then no longer exists. It
+// retries like RemoveWithRetry, and for the same reason: an antivirus or indexer
+// may hold a file that was just closed.
 func retire(path string) error {
 	inactive := fmt.Sprintf("%s.retired-%d", path, time.Now().UnixNano())
-	if err := renameNoReplace(path, inactive); err != nil {
+	for i := 1; ; i++ {
+		err := renameNoReplace(path, inactive)
+		if err == nil {
+			break
+		}
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		if i == 5 {
+			return err
+		}
+		time.Sleep(time.Duration(i) * 20 * time.Millisecond)
 	}
 	_ = os.Remove(inactive)
 	return nil

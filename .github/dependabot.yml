@@ -1,8 +1,7 @@
 version: 2
 
 updates:
-  # Go modules. The minimum toolchain (the go line of go.mod and the Dockerfile
-  # image) is raised by hand when govulncheck reports it.
+  # Go modules.
   - package-ecosystem: gomod
     directory: /
     schedule:
@@ -17,8 +16,12 @@ updates:
     schedule:
       interval: weekly
 
-  # The base images of the Dockerfile.
+  # The base image of the Dockerfile. Not the one that compiles: the minimum
+  # toolchain (that image and the go line of go.mod, which CI wants equal) is
+  # raised by hand when govulncheck reports it.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: golang

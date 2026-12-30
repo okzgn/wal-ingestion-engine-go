@@ -64,17 +64,16 @@ func OpenCheckpoint(path string) (*Checkpoint, uint64, error) {
 	// Save may have failed after WriteAt or after fsync. Confirming the file and
 	// its directory here makes every value this function returns durable before
 	// the caller can skip the final Save and start cleanup.
-	if err := c.Confirm(); err != nil {
+	if err := c.confirm(); err != nil {
 		_ = f.Close()
 		return nil, 0, err
 	}
 	return c, best, nil
 }
 
-// Confirm makes the checkpoint data and its directory entry durable without
-// writing a new value. Save also calls it indirectly through its own barriers;
-// OpenCheckpoint uses it when resuming from a slot written by a previous run.
-func (c *Checkpoint) Confirm() error {
+// confirm makes the checkpoint data and its directory entry durable: after
+// every Save, and before trusting what a previous run left.
+func (c *Checkpoint) confirm() error {
 	if err := c.f.Sync(); err != nil {
 		return fmt.Errorf("sync checkpoint: %w", err)
 	}
@@ -94,22 +93,23 @@ func (c *Checkpoint) Save(line uint64) error {
 	var b [slotSize]byte
 	binary.LittleEndian.PutUint64(b[:8], line)
 	binary.LittleEndian.PutUint32(b[8:], crc32.ChecksumIEEE(b[:8]))
-	n, err := c.f.WriteAt(b[:], int64(c.next*slotSize))
-	if err != nil {
+	if _, err := c.f.WriteAt(b[:], int64(c.next*slotSize)); err != nil {
 		return fmt.Errorf("write checkpoint: %w", err)
 	}
-	if n != len(b) {
-		return fmt.Errorf("write checkpoint: short write %d of %d", n, len(b))
-	}
-	if err := c.Confirm(); err != nil {
+	if err := c.confirm(); err != nil {
 		return err
 	}
 	c.next = (c.next + 1) % slots
 	return nil
 }
 
-// Close releases the file handle.
-func (c *Checkpoint) Close() error { return c.f.Close() }
+// Close releases the file handle. A nil Checkpoint has none.
+func (c *Checkpoint) Close() error {
+	if c == nil {
+		return nil
+	}
+	return c.f.Close()
+}
 
 func decodeSlot(b []byte) (uint64, bool) {
 	if len(b) != slotSize {

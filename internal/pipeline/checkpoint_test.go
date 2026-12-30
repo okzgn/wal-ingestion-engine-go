@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,44 +12,66 @@ import (
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
 
-func TestProcessor_SinkPanicIsOperationalNotEvidence(t *testing.T) {
-	s := panicSink{}
-	e := concurrentEnv(t, s, 1, nil)
-	path := e.writeFile(t, "panic.list", msg(1)+"\n")
-	err := e.proc.ProcessFile(context.Background(), path)
-	if !errors.Is(err, ErrRetryLater) {
-		t.Fatalf("want an operational retry, got %v", err)
+func TestCheckpoint_RoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.ckpt")
+	c, v, err := OpenCheckpoint(path)
+	if err != nil || v != 0 {
+		t.Fatalf("fresh checkpoint: v=%d err=%v", v, err)
 	}
-	if _, err := os.Stat(filepath.Join(e.failed, "panic.list.bad")); !os.IsNotExist(err) {
-		t.Fatalf("a sink panic became a dead letter: %v", err)
+	for _, n := range []uint64{50, 100, 150} {
+		if err := c.Save(n); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatal("the file must be preserved")
+	c.Close()
+
+	c, v, err = OpenCheckpoint(path)
+	if err != nil || v != 150 {
+		t.Fatalf("reopen: v=%d err=%v", v, err)
+	}
+	c.Close()
+}
+
+// Regression M7: the old text checkpoint could be torn and was parsed with an
+// ignored error. A damaged slot must never lose the previous value.
+func TestCheckpoint_TornWriteKeepsPreviousValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.ckpt")
+	c, _, _ := OpenCheckpoint(path)
+	_ = c.Save(100)
+	_ = c.Save(150) // lands in the other slot
+	c.Close()
+
+	data, _ := os.ReadFile(path)
+	// Corrupt the slot that holds 150 (the second one).
+	data[slotSize+2] ^= 0xFF
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, v, err := OpenCheckpoint(path)
+	if err != nil || v != 100 {
+		t.Fatalf("want fallback to 100, got %d (err=%v)", v, err)
+	}
+	// The next save must not overwrite the surviving slot.
+	_ = c.Save(200)
+	c.Close()
+	c, v, _ = OpenCheckpoint(path)
+	c.Close()
+	if v != 200 {
+		t.Fatalf("want 200, got %d", v)
 	}
 }
 
-type panicSink struct{}
-
-func (panicSink) Deliver(context.Context, string, []byte) error { panic("boom") }
-
-func TestProcessor_InvalidUTF8IsPreservedInDeadLetter(t *testing.T) {
-	s := &slowSink{}
-	e := concurrentEnv(t, s, 1, nil)
-	invalid := string([]byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}'})
-	path := e.writeFile(t, "utf8.list", invalid+"\n"+msg(1)+"\n")
-	if err := e.proc.ProcessFile(context.Background(), path); err != nil {
+func TestCheckpoint_GarbageMeansZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.ckpt")
+	// A legacy text checkpoint ("50" padded with spaces) is not a valid slot.
+	if err := os.WriteFile(path, []byte(fmt.Sprintf("%-20d", 50)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bad, err := os.ReadFile(filepath.Join(e.failed, "utf8.list.bad"))
-	if err != nil {
-		t.Fatal(err)
+	c, v, err := OpenCheckpoint(path)
+	if err != nil || v != 0 {
+		t.Fatalf("want 0, got %d (err=%v)", v, err)
 	}
-	if !strings.Contains(string(bad), invalid) || !strings.Contains(string(bad), "invalid UTF-8") {
-		t.Fatalf("dead letter = %q", bad)
-	}
-	if c := s.counts(); c[msg(1)] != 1 {
-		t.Fatalf("valid neighbour delivered %d times", c[msg(1)])
-	}
+	c.Close()
 }
 
 func TestProcessor_CheckpointAheadDoesNotDeleteTheFile(t *testing.T) {

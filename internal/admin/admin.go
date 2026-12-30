@@ -25,9 +25,8 @@ import (
 
 // Options configures the admin server.
 type Options struct {
-	Addr string
-	// Listener, when set, is served instead of binding Addr. Binding it up
-	// front lets a busy port fail before the engine touches its data directory.
+	// Listener is already bound, so that a busy port fails before the engine
+	// touches its data directory.
 	Listener net.Listener
 	Pprof    bool
 	// Ready reports whether the engine can take traffic, with a reason when not.
@@ -39,6 +38,9 @@ type Options struct {
 	// Backlog and Failed provide one consistent snapshot per response.
 	Backlog func() metrics.BacklogStats
 	Failed  func() metrics.FailedStats
+	// Connections reports the webhook connections open now and those refused
+	// because the limit was reached.
+	Connections func() (open, refused int64)
 
 	// Build identifies the running binary in /debug/vars ("build"). The zero
 	// value omits it.
@@ -51,25 +53,16 @@ type Admin struct {
 	ln  net.Listener
 }
 
-// Start binds the listener synchronously (so a busy port is reported at once)
-// and serves in the background.
+// Start serves the listener in the background. It takes the listener over: when
+// it fails, the listener is closed.
 func Start(o Options) (*Admin, error) {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	if o.Metrics == nil {
-		o.Metrics = metrics.New()
-	}
 	ln := o.Listener
-	if ln == nil {
-		var err error
-		if ln, err = net.Listen("tcp", o.Addr); err != nil {
-			return nil, err
-		}
-	}
-	if o.Pprof && !loopbackListener(ln) {
+	if o.Pprof && !loopback(ln.Addr()) {
 		_ = ln.Close()
-		return nil, fmt.Errorf("pprof requires a numeric loopback listener or localhost, got %s", ln.Addr())
+		return nil, fmt.Errorf("pprof requires a loopback listener, got %s", ln.Addr())
 	}
 	writeTimeout := 5 * time.Second
 	if o.Pprof {
@@ -91,34 +84,11 @@ func Start(o Options) (*Admin, error) {
 	return a, nil
 }
 
-// loopbackListener accepts only a numeric loopback address or localhost that
-// resolves exclusively to loopback addresses.
-func loopbackListener(ln net.Listener) bool {
-	host, _, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		return false
-	}
-	return loopbackHost(host)
-}
-
-func loopbackHost(host string) bool {
-	host = strings.Trim(host, "[]")
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	if strings.EqualFold(host, "localhost") {
-		ips, err := net.LookupIP(host)
-		if err != nil || len(ips) == 0 {
-			return false
-		}
-		for _, ip := range ips {
-			if !ip.IsLoopback() {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+// loopback reports whether a bound address can only be reached from this
+// machine. A host name such as localhost is resolved by then.
+func loopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP.IsLoopback()
 }
 
 // Addr is the bound address.
@@ -213,11 +183,6 @@ func vars(o Options) http.HandlerFunc {
 		if o.Failed != nil {
 			failed = o.Failed()
 		}
-		skip := map[string]struct{}{
-			"backlog_files": {}, "backlog_bytes": {}, "handoff_pending": {},
-			"handoff_pending_bytes": {}, "backlog_unknown_time_files": {},
-			"backlog_oldest_seconds": {}, "failed_bytes": {}, "failed_size_known": {},
-		}
 		var b bytes.Buffer
 		b.WriteString("{\n")
 		first := true
@@ -229,9 +194,6 @@ func vars(o Options) http.HandlerFunc {
 			fmt.Fprintf(&b, "%q: %s", key, raw)
 		}
 		for _, kv := range met.Snapshot() {
-			if _, drop := skip[kv.Key]; drop {
-				continue
-			}
 			write(kv.Key, kv.Value.String())
 		}
 		write("backlog_files", strconv.FormatInt(backlog.Files, 10))
@@ -239,7 +201,7 @@ func vars(o Options) http.HandlerFunc {
 		write("handoff_pending", strconv.FormatInt(backlog.HandoffPending, 10))
 		write("handoff_pending_bytes", strconv.FormatInt(backlog.HandoffPendingBytes, 10))
 		write("backlog_unknown_time_files", strconv.FormatInt(backlog.UnknownTimeFiles, 10))
-		fmt.Fprintf(&b, ",\n\"backlog_oldest_seconds\": %g", backlog.OldestSeconds)
+		write("backlog_oldest_seconds", strconv.FormatFloat(backlog.OldestSeconds, 'g', -1, 64))
 		write("failed_bytes", strconv.FormatInt(failed.Bytes, 10))
 		if failed.Known {
 			write("failed_size_known", "1")
@@ -250,14 +212,18 @@ func vars(o Options) http.HandlerFunc {
 		if !failed.At.IsZero() {
 			age = time.Since(failed.At).Seconds()
 		}
-		fmt.Fprintf(&b, ",\n\"failed_scan_age_seconds\": %g", age)
+		write("failed_scan_age_seconds", strconv.FormatFloat(age, 'g', -1, 64))
+		var open, refused int64
+		if o.Connections != nil {
+			open, refused = o.Connections()
+		}
+		write("connections_open", strconv.FormatInt(open, 10))
+		write("connections_refused", strconv.FormatInt(refused, 10))
 		if build != nil {
-			b.WriteString(",\n\"build\": ")
-			b.Write(build)
+			write("build", string(build))
 		}
 		if mem := expvar.Get("memstats"); mem != nil {
-			b.WriteString(",\n\"memstats\": ")
-			b.WriteString(mem.String())
+			write("memstats", mem.String())
 		}
 		b.WriteString("\n}\n")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

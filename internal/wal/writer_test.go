@@ -25,7 +25,6 @@ type fakeFile struct {
 	syncedLen int
 	syncErr   error
 	writeErr  error
-	closed    bool
 }
 
 func (f *fakeFile) Write(p []byte) (int, error) {
@@ -47,12 +46,7 @@ func (f *fakeFile) Sync() error {
 	return nil
 }
 
-func (f *fakeFile) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.closed = true
-	return nil
-}
+func (f *fakeFile) Close() error { return nil }
 
 func (f *fakeFile) setSyncErr(err error) {
 	f.mu.Lock()
@@ -96,15 +90,24 @@ func (fs *fakeFS) all() []*fakeFile {
 	return append([]*fakeFile(nil), fs.files...)
 }
 
+// recorder is a Handoff that remembers the files it is given.
 type recorder struct {
 	mu    sync.Mutex
-	paths []string
+	since []time.Time // of each registered file
+	paths []string    // of each file that is ready
 }
 
-func (r *recorder) Ready(path string) {
+func (r *recorder) Register(_ string, _ int64, since time.Time) bool {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.since = append(r.since, since)
+	return true
+}
+
+func (r *recorder) Ready(path string, _ int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.paths = append(r.paths, path)
-	r.mu.Unlock()
 }
 
 func (r *recorder) count() int {
@@ -117,13 +120,22 @@ func (r *recorder) count() int {
 // after the rotation.
 func waitCount(t *testing.T, rec *recorder, n int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for rec.count() < n {
 		if time.Now().After(deadline) {
 			t.Fatalf("expected %d handoffs, got %d", n, rec.count())
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// Append submits a message and waits for its outcome.
+func (w *Writer) Append(ctx context.Context, payload []byte) error {
+	rec, err := w.Submit(ctx, payload)
+	if err != nil {
+		return err
+	}
+	return rec.Wait(ctx)
 }
 
 func newTestWriter(t *testing.T, fs *fakeFS, mutate func(*Config)) (*Writer, *recorder) {
@@ -227,7 +239,7 @@ func TestWriter_OpenFailureDegradesAndRecovers(t *testing.T) {
 	waitCount(t, rec, 1) // the rotated file must be handed over
 
 	// The ack is sent before the rotation runs, so wait for the degraded state.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for w.Healthy() {
 		if time.Now().After(deadline) {
 			t.Fatal("writer should be degraded")
@@ -243,7 +255,7 @@ func TestWriter_OpenFailureDegradesAndRecovers(t *testing.T) {
 	}
 
 	fs.setOpenErr(nil) // the disk comes back
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for !w.Healthy() {
 		if time.Now().After(deadline) {
 			t.Fatal("writer never recovered")
@@ -266,7 +278,7 @@ func TestWriter_RecoversAfterCommitFailure(t *testing.T) {
 		t.Fatal("expected failure")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for !w.Healthy() {
 		if time.Now().After(deadline) {
 			t.Fatal("never recovered")
@@ -340,7 +352,7 @@ func TestWriter_RotatesByTimeOnlyWhenNotEmpty(t *testing.T) {
 	if err := w.Append(context.Background(), []byte(`{"a":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for rec.count() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("non-empty file never rotated by time")

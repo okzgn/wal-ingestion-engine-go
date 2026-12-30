@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -44,8 +45,8 @@ type Preparer interface {
 }
 
 // Prober is implemented by sinks that can check destination availability
-// without sending a message. It is used only when a file has no next line that
-// could serve as real delivery evidence.
+// without sending a message. It is used only when no later line of the file can
+// serve as evidence.
 type Prober interface {
 	Probe(ctx context.Context) error
 }
@@ -175,6 +176,20 @@ func NewHTTP(cfg HTTPConfig) *HTTP {
 				TLSHandshakeTimeout: 10 * time.Second,
 				ForceAttemptHTTP2:   true,
 				DisableCompression:  true, // response bodies are discarded
+				// A dial goes on after the request that asked for it has timed out,
+				// and keeps one of the MaxConnsPerHost slots until it ends: without
+				// a limit of its own, that is when the kernel gives up (minutes).
+				DialContext: (&net.Dialer{Timeout: cfg.Timeout}).DialContext,
+				// Only Location is used. The default is 10 MiB for each delivery.
+				MaxResponseHeaderBytes: 64 << 10,
+				// Over HTTP/2 every delivery shares one connection, and a timed-out
+				// request does not close it. If a firewall or a load balancer drops
+				// it without telling, only a ping finds out; without one, every
+				// delivery would time out until the kernel gives up (minutes).
+				HTTP2: &http.HTTP2Config{
+					SendPingTimeout: cfg.Timeout,
+					PingTimeout:     min(cfg.Timeout, 5*time.Second),
+				},
 			},
 		},
 	}
@@ -411,9 +426,34 @@ func (h *HTTP) do(req *http.Request) (*http.Response, error) {
 	resp, err := h.client.Do(req)
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return nil, fmt.Errorf("%s %s: %w", req.Method, origin(req.URL), ue.Err)
+		return nil, &requestError{op: req.Method + " " + origin(req.URL), err: ue.Err}
 	}
 	return resp, err
+}
+
+// maxErrorText bounds what one failed request writes to the log and to
+// failed/*.bad.
+const maxErrorText = 512
+
+// requestError keeps the cause for errors.Is and bounds its text. When the
+// destination does not speak HTTP, net/http quotes what it sent, which can be
+// our own request echoed back: that would bring in the token of its URL.
+type requestError struct {
+	op  string
+	err error
+}
+
+func (e *requestError) Unwrap() error { return e.err }
+
+func (e *requestError) Error() string {
+	msg := e.err.Error()
+	if head, _, quoted := strings.Cut(msg, `"`); quoted && strings.Contains(head, "transport connection broken") {
+		msg = head + "(not HTTP; what the destination sent is not shown)"
+	}
+	if len(msg) > maxErrorText {
+		msg = strings.ToValidUTF8(msg[:maxErrorText], "") + "..."
+	}
+	return e.op + ": " + msg
 }
 
 // origin is the part of a URL that cannot carry a credential.

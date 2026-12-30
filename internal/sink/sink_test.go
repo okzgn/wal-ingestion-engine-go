@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -73,6 +74,112 @@ func TestHTTP_PermanentStatusesAreConfigurable(t *testing.T) {
 
 // A redirect used to be followed: Go turns the POST into a GET without a body
 // and a 200 on that GET was reported as a successful delivery.
+// silentProxy forwards TCP connections to target until forget is called. From
+// then on the open ones swallow everything, the way a firewall or a load
+// balancer forgets a connection: no data, no reset. New ones work.
+func silentProxy(t *testing.T, target string) (addr string, forget func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu     sync.Mutex
+		silent []*atomic.Bool
+		conns  []net.Conn
+	)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	pipe := func(dst, src net.Conn, forgotten *atomic.Bool) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if forgotten.Load() {
+				if err != nil {
+					return
+				}
+				continue
+			}
+			if n > 0 {
+				_, _ = dst.Write(buf[:n])
+			}
+			if err != nil {
+				_ = dst.Close()
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			forgotten := new(atomic.Bool)
+			mu.Lock()
+			silent, conns = append(silent, forgotten), append(conns, in, out)
+			mu.Unlock()
+			go pipe(out, in, forgotten)
+			go pipe(in, out, forgotten)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, s := range silent {
+			s.Store(true)
+		}
+	}
+}
+
+// Over HTTP/2 every delivery shares one connection. When it is dropped without
+// a word, a request that times out does not close it, and the next ones used to
+// follow it into the hole: with the defaults, over a minute without delivering
+// anything although the destination was healthy.
+func TestHTTP_ReplacesASilentlyDroppedHTTP2Connection(t *testing.T) {
+	var proto atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		proto.Store(int32(r.ProtoMajor))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	addr, forget := silentProxy(t, srv.Listener.Addr().String())
+
+	s := NewHTTP(HTTPConfig{URL: "https://" + addr, Timeout: 500 * time.Millisecond, MaxConns: 4})
+	defer s.CloseIdleConnections()
+	s.client.Transport.(*http.Transport).TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	if err := s.Deliver(context.Background(), "f:1", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if proto.Load() != 2 {
+		t.Fatalf("the test needs HTTP/2, got HTTP/%d", proto.Load())
+	}
+
+	forget()
+	for attempt := 1; ; attempt++ {
+		err := s.Deliver(context.Background(), "f:2", []byte(`{}`))
+		if err == nil {
+			t.Logf("delivered at attempt %d", attempt)
+			return
+		}
+		if attempt == 10 {
+			t.Fatalf("still using the dead connection after %d attempts: %v", attempt, err)
+		}
+	}
+}
+
 func TestHTTP_RedirectIsNotFollowed(t *testing.T) {
 	for _, code := range []int{301, 302, 303, 307, 308} {
 		var reached bool
@@ -313,5 +420,78 @@ func TestHTTP_KeyPointerDeduplicatesSenderRetries(t *testing.T) {
 	}
 	if fmt.Sprint(delivery) != "[ingest_1.list:7 ingest_2.list:3 ingest_2.list:4]" {
 		t.Fatalf("%s = %v; it must always be the engine key", DeliveryIDHeader, delivery)
+	}
+}
+
+// net/http quotes an answer that is not HTTP: it could fill the log and the
+// dead-letter file, or bring back the token of the URL.
+func TestHTTP_ErrorsAreBoundedAndDoNotQuoteTheAnswer(t *testing.T) {
+	var answer atomic.Value
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Read(make([]byte, 4096))
+			_, _ = c.Write([]byte(answer.Load().(string)))
+			_ = c.Close()
+		}
+	}()
+	s := NewHTTP(HTTPConfig{URL: "http://" + ln.Addr().String() + "/hook?token=S3CRET", Timeout: 5 * time.Second})
+	defer s.CloseIdleConnections()
+	for name, a := range map[string]string{
+		"echo":            "POST /hook?token=S3CRET HTTP/1.1\r\n\r\n",
+		"binary":          strings.Repeat("\x00", 60<<10) + "\r\n\r\n",
+		"huge line":       strings.Repeat("A", 1<<20) + "\r\n\r\n",
+		"huge header":     "HTTP/1.1 200 OK\r\nX: " + strings.Repeat("A", 1<<20) + "\r\n\r\n",
+		"bad header line": "HTTP/1.1 200 OK\r\n" + strings.Repeat("A", 60<<10) + "\r\n\r\n",
+	} {
+		answer.Store(a)
+		err := s.Deliver(context.Background(), "f:1", []byte(`{}`))
+		if err == nil || IsPermanent(err) || len(err.Error()) > 700 || strings.Contains(err.Error(), "S3CRET") {
+			t.Errorf("%s: %d bytes, permanent=%v: %.200v", name, len(fmt.Sprint(err)), IsPermanent(err), err)
+		}
+	}
+	// The cause is still there for errors.Is.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Deliver(ctx, "f:1", []byte(`{}`)); !errors.Is(err, context.Canceled) {
+		t.Errorf("lost the cause: %v", err)
+	}
+}
+
+// Many destinations take their token in the path or in the query string. Delivery errors are
+// logged on every retry and stored in failed/*.bad, so they must not carry it.
+func TestHTTP_ErrorsDoNotLeakTheURL(t *testing.T) {
+	const secret = "s3cr3t-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://user:"+secret+"@elsewhere.example"+r.URL.RequestURI())
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	live := srv.URL
+	defer srv.Close()
+	gone := httptest.NewServer(http.NotFoundHandler())
+	dead := gone.URL
+	gone.Close()
+
+	for name, base := range map[string]string{"redirect": live, "network error": dead} {
+		h := NewHTTP(HTTPConfig{URL: base + "/hook/" + secret + "?token=" + secret, ProbeURL: base + "/up/" + secret, Timeout: 5 * time.Second})
+		for op, err := range map[string]error{
+			"deliver": h.Deliver(context.Background(), "f:1", []byte(`{}`)),
+			"probe":   h.Probe(context.Background()),
+		} {
+			if err == nil {
+				t.Fatalf("%s/%s: want an error", name, op)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s/%s leaks the secret: %v", name, op, err)
+			}
+		}
 	}
 }

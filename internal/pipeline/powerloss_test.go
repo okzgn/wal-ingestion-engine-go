@@ -82,7 +82,7 @@ func (d *disk) snapshot() map[string]extent {
 // then come out of recovery, and nothing torn may be delivered.
 func TestPowerLoss_AcknowledgedMessagesSurvive(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, quiet)
+	sp, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,8 @@ func TestPowerLoss_AcknowledgedMessagesSurvive(t *testing.T) {
 			defer wg.Done()
 			for i := 0; !stop.Load(); i++ {
 				id := fmt.Sprintf("g%d-%d", g, i)
-				if w.Append(context.Background(), []byte(fmt.Sprintf(`{"id":%q}`, id))) == nil {
+				receipt, err := w.Submit(context.Background(), []byte(fmt.Sprintf(`{"id":%q}`, id)))
+				if err == nil && receipt.Wait(context.Background()) == nil {
 					mu.Lock()
 					acked = append(acked, id)
 					mu.Unlock()
@@ -194,7 +195,7 @@ func TestPowerLoss_AcknowledgedMessagesSurvive(t *testing.T) {
 	last.Close()
 
 	// The next start.
-	sp2, err := spool.Open(root, quiet)
+	sp2, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

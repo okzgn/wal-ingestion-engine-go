@@ -69,7 +69,7 @@ func TestLoad_EmptyEnvCountsAsSet(t *testing.T) {
 }
 
 func TestLoad_SecretsAreEnvOnly(t *testing.T) {
-	c, err := Load(nil, env(map[string]string{"WEBHOOK_SECRET": "s", "SINK_AUTHORIZATION": "Bearer t", "SINK_HEADERS": "X-Api-Key: k"}))
+	c, err := Load(nil, env(map[string]string{"WEBHOOK_SECRET": "s", "SINK_URL": "http://localhost:9000", "SINK_AUTHORIZATION": "Bearer t", "SINK_HEADERS": "X-Api-Key: k"}))
 	if err != nil || c.WebhookSecret != "s" || c.SinkAuthorization != "Bearer t" || c.SinkHeaders.Get("X-Api-Key") != "k" {
 		t.Fatalf("secrets via env: %v %+v", err, c)
 	}
@@ -99,8 +99,9 @@ func TestLoad_SinkSettings(t *testing.T) {
 		t.Fatalf("statuses: %v", c.SinkPermanentStatuses)
 	}
 	c, err = Load([]string{"-sink-permanent-statuses", ""}, env(nil))
-	if err != nil || len(c.SinkPermanentStatuses) != 0 {
-		t.Fatalf("an empty list means nothing is permanent: %v %v", err, c.SinkPermanentStatuses)
+	// Never nil: the sink reads nil as "not configured" and applies its defaults.
+	if err != nil || c.SinkPermanentStatuses == nil || len(c.SinkPermanentStatuses) != 0 {
+		t.Fatalf("an empty list means nothing is permanent: %v %#v", err, c.SinkPermanentStatuses)
 	}
 }
 
@@ -133,8 +134,9 @@ func TestLoad_Errors(t *testing.T) {
 		{"message limit above the reader's", nil, map[string]string{"MAX_MESSAGE_SIZE": "32MiB", "MAX_BATCH_BYTES": "32MiB"}, "MAX_MESSAGE_SIZE must not exceed 16MiB"},
 		{"write <= ack", nil, map[string]string{"WRITE_TIMEOUT": "5s", "ACK_TIMEOUT": "5s"}, "WRITE_TIMEOUT"},
 		{"inflight below message", nil, map[string]string{"MAX_INFLIGHT_BYTES": "1KiB"}, "MAX_INFLIGHT_BYTES"},
-		{"batch below message", nil, map[string]string{"MAX_BATCH_BYTES": "1KiB"}, "MAX_BATCH_BYTES"},
-		{"body memory below message", nil, map[string]string{"MAX_BODY_MEMORY": "1KiB"}, "MAX_BODY_MEMORY"},
+		{"batch without room for the terminator", nil, map[string]string{"MAX_BATCH_BYTES": "1048576"}, "MAX_MESSAGE_SIZE+1"},
+		{"huge batch", nil, map[string]string{"MAX_BATCH_BYTES": "65MiB"}, "MAX_BATCH_BYTES must not exceed"},
+		{"body memory below two copies of the message", nil, map[string]string{"MAX_BODY_MEMORY": "2MiB"}, "2*MAX_MESSAGE_SIZE+1"},
 		{"bad sink url", nil, map[string]string{"SINK_URL": "ftp://x"}, "SINK_URL"},
 		{"credentials in sink url", nil, map[string]string{"SINK_URL": "https://user:pass@x.example/e"}, "SINK_AUTHORIZATION"},
 		{"bad sink header", nil, map[string]string{"SINK_HEADERS": "no colon"}, "SINK_HEADERS"},
@@ -142,6 +144,11 @@ func TestLoad_Errors(t *testing.T) {
 		{"reserved header", nil, map[string]string{"SINK_HEADERS": "idempotency-key: v"}, "Idempotency-Key"},
 		{"bad key pointer", nil, map[string]string{"SINK_KEY_JSON_POINTER": "id"}, "SINK_KEY_JSON_POINTER"},
 		{"bad key pointer escape", nil, map[string]string{"SINK_KEY_JSON_POINTER": "/a~2b"}, "SINK_KEY_JSON_POINTER"},
+		{"host header", nil, map[string]string{"SINK_HEADERS": "Host: evil"}, "Host"},
+		{"control byte in a header", nil, map[string]string{"SINK_HEADERS": "X-Test: a\x7fb"}, "SINK_HEADERS"},
+		{"control byte in the authorization", nil, map[string]string{"SINK_URL": "https://sink.example/e", "SINK_AUTHORIZATION": "Bearer a\rb"}, "SINK_AUTHORIZATION"},
+		{"probe without a sink", nil, map[string]string{"SINK_PROBE_URL": "http://sink.example/health"}, "requires SINK_URL"},
+		{"probe of another origin", nil, map[string]string{"SINK_URL": "https://sink.example/e", "SINK_PROBE_URL": "https://other.example/health"}, "same scheme"},
 		{"bad permanent status", nil, map[string]string{"SINK_PERMANENT_STATUSES": "200"}, "SINK_PERMANENT_STATUSES"},
 		{"non-numeric status", nil, map[string]string{"SINK_PERMANENT_STATUSES": "4xx"}, "SINK_PERMANENT_STATUSES"},
 		{"bad trusted proxy", nil, map[string]string{"TRUSTED_PROXIES": "proxy.internal"}, "TRUSTED_PROXIES"},
@@ -151,6 +158,22 @@ func TestLoad_Errors(t *testing.T) {
 		{"scheme without secret", nil, map[string]string{"WEBHOOK_SIGNATURE_SCHEME": "stripe"}, "WEBHOOK_SECRET"},
 		{"timestamp header with stripe", nil, map[string]string{"WEBHOOK_SECRET": "s", "WEBHOOK_SIGNATURE_SCHEME": "stripe", "WEBHOOK_TIMESTAMP_HEADER": "X-T"}, "does not apply"},
 		{"zero idle timeout", nil, map[string]string{"IDLE_TIMEOUT": "0s"}, "IDLE_TIMEOUT"},
+		{"linger as long as the ack", nil, map[string]string{"COMMIT_LINGER": "5s"}, "ACK_TIMEOUT"},
+		{"huge queue", nil, map[string]string{"QUEUE_SIZE": "1000000000000000"}, "QUEUE_SIZE"},
+		{"sink url with a trailing space", nil, map[string]string{"SINK_URL": "http://x.example/e "}, "SINK_URL"},
+		{"sink url without a host name", nil, map[string]string{"SINK_URL": "http://:9000/e"}, "SINK_URL"},
+		{"sink url with an impossible port", nil, map[string]string{"SINK_URL": "http://x.example:99999/e"}, "SINK_URL"},
+		{"sink credentials without a sink", nil, map[string]string{"SINK_AUTHORIZATION": "Bearer t"}, "SINK_URL"},
+		{"signature header without a secret", nil, map[string]string{"WEBHOOK_SECRET": "", "WEBHOOK_SIGNATURE_HEADER": "X-Sig"}, "WEBHOOK_SECRET"},
+		{"endpoint with a router constraint", nil, map[string]string{"ENDPOINT": "/hook/:id<regex([a-z)>"}, "ENDPOINT must be only a path"},
+		{"trusted proxy with a zone", nil, map[string]string{"TRUSTED_PROXIES": "fe80::1%eth0"}, "TRUSTED_PROXIES"},
+		{"negative free space", nil, map[string]string{"MIN_FREE_BYTES": "-1"}, "MIN_FREE_BYTES"},
+		{"relative endpoint", nil, map[string]string{"ENDPOINT": "webhook"}, "ENDPOINT must start with '/'"},
+		// No request could ever match these: every sender would get a 404.
+		{"endpoint with a query", nil, map[string]string{"ENDPOINT": "/webhook?token=x"}, "ENDPOINT must be only a path"},
+		{"endpoint with a fragment", nil, map[string]string{"ENDPOINT": "/webhook#x"}, "ENDPOINT must be only a path"},
+		{"endpoint with a space", nil, map[string]string{"ENDPOINT": "/web hook"}, "ENDPOINT must be only a path"},
+		{"endpoint not encoded", nil, map[string]string{"ENDPOINT": "/señal"}, "ENDPOINT must be only a path"},
 		{"bad log level", nil, map[string]string{"LOG_LEVEL": "loud"}, "LOG_LEVEL"},
 		{"unknown flag", []string{"-nope"}, nil, "flags"},
 		{"stray argument", []string{"stray"}, nil, "unexpected arguments"},
@@ -168,7 +191,57 @@ func TestLoad_Errors(t *testing.T) {
 	}
 }
 
-func TestValidate_ReportsEveryProblemAtOnce(t *testing.T) {
+func TestLoad_ProbeOnTheDefaultPortSharesTheOrigin(t *testing.T) {
+	_, err := Load(nil, env(map[string]string{"SINK_URL": "https://sink.example/e", "SINK_PROBE_URL": "https://sink.example:443/health"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A configuration error is printed on stderr and ends up in the service log.
+func TestLoad_InvalidSinkURLIsNotEchoed(t *testing.T) {
+	for _, v := range []string{
+		"ftp://user:s3cr3t@backend/in",
+		"user:s3cr3t@backend/in",
+		"http://backend:port/in?token=s3cr3t",
+	} {
+		_, err := Load(nil, env(map[string]string{"SINK_URL": v}))
+		if err == nil || !strings.Contains(err.Error(), "SINK_URL") {
+			t.Fatalf("%s: want an error naming SINK_URL, got %v", v, err)
+		}
+		if strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("the error leaks the credential: %v", err)
+		}
+	}
+}
+
+// The same goes for the values that are sent as headers.
+func TestLoad_InvalidCredentialsAreNotEchoed(t *testing.T) {
+	for name, value := range map[string]string{"SINK_AUTHORIZATION": "Bearer s3cr3t\n", "SINK_HEADERS": "X-Api-Key: s3cr3t\x7f"} {
+		_, err := Load(nil, env(map[string]string{"SINK_URL": "https://sink.example/e", name: value}))
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("want an error naming %s, got %v", name, err)
+		}
+		if strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("the error leaks the credential: %v", err)
+		}
+	}
+}
+
+// A header name with a typo never matches a request: every webhook would get
+// 401, or the rate limit would key on the proxy, with nothing in the log.
+func TestLoad_InvalidHeaderNamesAreRefused(t *testing.T) {
+	for _, name := range []string{"WEBHOOK_SIGNATURE_HEADER", "WEBHOOK_TIMESTAMP_HEADER", "PROXY_HEADER"} {
+		_, err := Load(nil, env(map[string]string{
+			"WEBHOOK_SECRET": "x", "TRUSTED_PROXIES": "10.0.0.1", name: "X-Name: ",
+		}))
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: want an error naming it, got %v", name, err)
+		}
+	}
+}
+
+func TestLoad_ReportsEveryProblemAtOnce(t *testing.T) {
 	_, err := Load(nil, env(map[string]string{"WORKERS": "0", "QUEUE_SIZE": "0"}))
 	if err == nil || !strings.Contains(err.Error(), "WORKERS") || !strings.Contains(err.Error(), "QUEUE_SIZE") {
 		t.Fatalf("both problems should be reported, got %v", err)
@@ -221,6 +294,26 @@ func TestLoad_BooleanFlagNeedsNoValue(t *testing.T) {
 	for _, s := range settings(&Config{}) {
 		if (s.def == "true" || s.def == "false") != boolSettings[s.env] {
 			t.Errorf("%s: default %q but boolSettings says %v", s.env, s.def, boolSettings[s.env])
+		}
+	}
+}
+
+// Profiles on an address that others can reach used to be refused only once the
+// data directory was open, and by a message that named no setting.
+func TestLoad_PprofNeedsALoopbackAddress(t *testing.T) {
+	for addr, ok := range map[string]bool{
+		"127.0.0.1:9090": true, "[::1]:9090": true, "localhost:9090": true, "": true, // disabled
+		":9090": false, "0.0.0.0:9090": false, "[::]:9090": false, "10.0.0.5:9090": false,
+	} {
+		_, err := Load(nil, env(map[string]string{"ADMIN_PPROF": "true", "ADMIN_ADDR": addr}))
+		if ok && err != nil {
+			t.Errorf("%q: %v", addr, err)
+		}
+		if !ok && (err == nil || !strings.Contains(err.Error(), "ADMIN_PPROF") || !strings.Contains(err.Error(), "ADMIN_ADDR")) {
+			t.Errorf("%q: error %v, want one that names both settings", addr, err)
+		}
+		if _, err := Load(nil, env(map[string]string{"ADMIN_ADDR": addr})); err != nil {
+			t.Errorf("%q without pprof: %v", addr, err)
 		}
 	}
 }

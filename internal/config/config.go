@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -36,6 +37,9 @@ const MaxBatchBytesLimit = 64 << 20
 // once: past this point a faster destination helps, more concurrency does not.
 const MaxSinkConcurrency = 64
 
+// MaxQueueSize caps QUEUE_SIZE: the whole queue is allocated at startup.
+const MaxQueueSize = 1 << 20
+
 // DefaultAdminAddr is the shared default of the server and the healthcheck
 // subcommand.
 const DefaultAdminAddr = "127.0.0.1:9090"
@@ -57,6 +61,7 @@ type Config struct {
 	MaxBacklogBytes  int64
 	MaxBodyMemory    int64
 	MaxFailedBytes   int64
+	MinFreeBytes     int64
 
 	Workers               int
 	SinkConcurrency       int
@@ -119,6 +124,7 @@ func settings(c *Config) []setting {
 		{"MAX_INFLIGHT_BYTES", "max-inflight-bytes", "64MiB", "503 above this many bytes waiting for the disk", size(&c.MaxInflightBytes)},
 		{"MAX_BACKLOG_BYTES", "max-backlog-bytes", "1GiB", "503 above this much unprocessed data on disk", size(&c.MaxBacklogBytes)},
 		{"MAX_FAILED_BYTES", "max-failed-bytes", "0", "503 while failed/ holds more than this (0 = no limit)", size(&c.MaxFailedBytes)},
+		{"MIN_FREE_BYTES", "min-free-bytes", "64MiB", "503 while the filesystem of DATA_DIR has less than this free, so there is always room to finish what is stored (0 = no limit)", size(&c.MinFreeBytes)},
 		{"MAX_BODY_MEMORY", "max-body-memory", "256MiB", "503 above this many bytes of request bodies in memory at once (0 = no limit)", size(&c.MaxBodyMemory)},
 
 		{"WORKERS", "workers", "4", "files processed at the same time", num(&c.Workers)},
@@ -202,7 +208,7 @@ func Load(args []string, lookup func(string) (string, bool)) (*Config, error) {
 	if visitErr != nil {
 		return nil, visitErr
 	}
-	if err := c.Validate(); err != nil {
+	if err := c.validate(); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -225,7 +231,7 @@ func (f *flagValue) Set(v string) error { f.value = v; return nil }
 // IsBoolFlag lets the flag package accept the flag without a value.
 func (f *flagValue) IsBoolFlag() bool { return f.isBool }
 
-// Usage describes every setting, for -h output and the README.
+// Usage describes every setting, for the -h output.
 func Usage() string {
 	var b strings.Builder
 	for _, s := range settings(&Config{}) {
@@ -238,8 +244,10 @@ func Usage() string {
 	return b.String()
 }
 
-// Validate rejects inconsistent settings with a message that names the culprit.
-func (c *Config) Validate() error {
+// validate rejects inconsistent settings with a message that names the culprit.
+// The parsers of the settings have done their part: a size, for one, is never
+// negative here.
+func (c *Config) validate() error {
 	var errs []error
 	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
@@ -251,6 +259,10 @@ func (c *Config) Validate() error {
 	}
 	if !strings.HasPrefix(c.Endpoint, "/") {
 		bad("ENDPOINT must start with '/', got %q", c.Endpoint)
+	} else if strings.ContainsFunc(c.Endpoint, func(r rune) bool { return r <= ' ' || r > '~' || strings.ContainsRune(`?#<>\`, r) }) {
+		// Senders encode these or do not send them, so no request would match.
+		// To the router "<" also opens a constraint, and it panics on a bad one.
+		bad("ENDPOINT must be only a path, without a query, a fragment, spaces or characters that need encoding, got %q", c.Endpoint)
 	}
 	if c.MaxMessageSize < 1024 {
 		bad("MAX_MESSAGE_SIZE must be at least 1KiB")
@@ -258,13 +270,7 @@ func (c *Config) Validate() error {
 	if c.MaxMessageSize > MaxMessageSizeLimit {
 		bad("MAX_MESSAGE_SIZE must not exceed 16MiB: a larger message would be acknowledged and then be too long to deliver")
 	}
-	maxMsg := c.MaxMessageSize
-	if maxMsg < 0 {
-		maxMsg = 0
-	}
-	if maxMsg > MaxMessageSizeLimit {
-		maxMsg = MaxMessageSizeLimit
-	}
+	maxMsg := min(c.MaxMessageSize, MaxMessageSizeLimit) // so the sums below cannot overflow
 	if c.MaxFileSize < 1 {
 		bad("MAX_FILE_SIZE must be positive")
 	}
@@ -281,23 +287,17 @@ func (c *Config) Validate() error {
 	if c.MaxBatchBytes > MaxBatchBytesLimit {
 		bad("MAX_BATCH_BYTES must not exceed %d bytes", MaxBatchBytesLimit)
 	}
-	if c.MaxBatchBytes > int64(maxInt()) {
-		bad("MAX_BATCH_BYTES does not fit in an int on this platform")
-	}
 	if c.CommitLinger < 0 {
 		bad("COMMIT_LINGER must not be negative")
 	}
-	if c.QueueSize < 1 {
-		bad("QUEUE_SIZE must be at least 1")
+	if c.CommitLinger > 0 && c.CommitLinger >= c.AckTimeout {
+		bad("COMMIT_LINGER (%s) must be below ACK_TIMEOUT (%s), or a message that comes alone would be stored and yet answered with 503", c.CommitLinger, c.AckTimeout)
+	}
+	if c.QueueSize < 1 || c.QueueSize > MaxQueueSize {
+		bad("QUEUE_SIZE must be between 1 and %d", MaxQueueSize)
 	}
 	if c.MaxInflightBytes <= c.MaxMessageSize {
 		bad("MAX_INFLIGHT_BYTES must exceed MAX_MESSAGE_SIZE, or the largest message could never be accepted")
-	}
-	if c.MaxBacklogBytes < 0 {
-		bad("MAX_BACKLOG_BYTES must not be negative (0 disables the limit)")
-	}
-	if c.MaxFailedBytes < 0 {
-		bad("MAX_FAILED_BYTES must not be negative (0 disables the limit)")
 	}
 	if c.MaxBodyMemory != 0 && c.MaxBodyMemory < 2*maxMsg+1 {
 		bad("MAX_BODY_MEMORY must be at least 2*MAX_MESSAGE_SIZE+1 (%d), or the largest message could never be accepted (0 disables the limit)", 2*maxMsg+1)
@@ -308,7 +308,7 @@ func (c *Config) Validate() error {
 	if c.SinkConcurrency < 1 || c.SinkConcurrency > MaxSinkConcurrency {
 		bad("SINK_CONCURRENCY must be between 1 and %d", MaxSinkConcurrency)
 	}
-	if int64(c.Workers) > int64(maxInt())/int64(max(c.SinkConcurrency, 1)) {
+	if c.Workers > math.MaxInt/max(c.SinkConcurrency, 1) {
 		bad("WORKERS x SINK_CONCURRENCY does not fit in an int on this platform")
 	}
 	if c.CheckpointInterval < 1 {
@@ -317,12 +317,16 @@ func (c *Config) Validate() error {
 	if c.SinkURL != "" {
 		u, err := url.Parse(c.SinkURL)
 		switch {
-		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			!validPort(u.Port()) || strings.TrimSpace(c.SinkURL) != c.SinkURL:
 			// Not echoed: this message is logged and the value may hold a password.
-			bad("SINK_URL must be an http(s) URL with a host")
+			bad("SINK_URL must be an http(s) URL with a host, a valid port and no spaces around it")
 		case u.User != nil:
 			bad("SINK_URL must not carry credentials (they would show up in logs); use SINK_AUTHORIZATION")
 		}
+	} else if c.SinkAuthorization != "" || len(c.SinkHeaders) > 0 || c.SinkKeyJSONPointer != "" {
+		// Somebody means to deliver, and every message would be discarded.
+		bad("SINK_AUTHORIZATION, SINK_HEADERS and SINK_KEY_JSON_POINTER require SINK_URL")
 	}
 	if c.SinkProbeURL != "" {
 		if c.SinkURL == "" {
@@ -341,12 +345,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if c.SinkAuthorization != "" {
-		if err := validHeaderValue(c.SinkAuthorization); err != nil {
+		if !validHeaderValue(c.SinkAuthorization) {
 			bad("SINK_AUTHORIZATION contains an invalid HTTP header value")
 		}
-	}
-	if err := validateHeaderMap(c.SinkHeaders); err != nil {
-		bad("SINK_HEADERS: %v", err)
 	}
 	if p := c.SinkKeyJSONPointer; p != "" {
 		ok := strings.HasPrefix(p, "/")
@@ -397,6 +398,9 @@ func (c *Config) Validate() error {
 	if c.WebhookTimestampHeader != "" && c.WebhookSecret == "" {
 		bad("WEBHOOK_TIMESTAMP_HEADER requires WEBHOOK_SECRET")
 	}
+	if c.WebhookSignatureHeader != "" && c.WebhookSecret == "" {
+		bad("WEBHOOK_SIGNATURE_HEADER requires WEBHOOK_SECRET")
+	}
 	if c.WebhookTolerance <= 0 {
 		bad("WEBHOOK_TOLERANCE must be positive")
 	}
@@ -404,13 +408,13 @@ func (c *Config) Validate() error {
 		bad("RATE_LIMIT_PER_MINUTE must not be negative")
 	}
 	for _, p := range c.TrustedProxies {
-		if _, err := netip.ParseAddr(p); err == nil {
+		if a, err := netip.ParseAddr(p); err == nil && a.Zone() == "" {
 			continue
 		}
 		if _, err := netip.ParsePrefix(p); err == nil {
 			continue
 		}
-		bad("TRUSTED_PROXIES: %q is neither an IP address nor a CIDR range", p)
+		bad("TRUSTED_PROXIES: %q is neither an IP address without a zone nor a CIDR range", p)
 	}
 	// A misspelled name never matches a request header: every webhook would get
 	// 401, or the rate limit would silently key on the proxy.
@@ -438,6 +442,9 @@ func (c *Config) Validate() error {
 	if c.MaxConnections < 1 {
 		bad("MAX_CONNECTIONS must be at least 1")
 	}
+	if c.AdminPprof && c.AdminAddr != "" && !maybeLoopback(c.AdminAddr) {
+		bad("ADMIN_PPROF needs a loopback ADMIN_ADDR such as 127.0.0.1:9090 (profiles show the contents of the memory, and that listener has no authentication), got %q", c.AdminAddr)
+	}
 	if c.ShutdownTimeout <= 0 {
 		bad("SHUTDOWN_TIMEOUT must be positive")
 	}
@@ -452,6 +459,19 @@ func (c *Config) Validate() error {
 		bad("LOG_FORMAT must be text or json, got %q", c.LogFormat)
 	}
 	return errors.Join(errs...)
+}
+
+// maybeLoopback reports whether addr can be an address of this machine only. The
+// admin listener checks again what a host name turned out to be.
+func maybeLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return true // the listener reports what is wrong with it
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return host != ""
 }
 
 func str(p *string) func(string) error {
@@ -510,10 +530,11 @@ func list(p *[]string) func(string) error {
 	}
 }
 
-// ints parses a comma-separated list of integers.
+// ints parses a comma-separated list of integers. An empty value is an empty
+// list, never nil: "none" must not be mistaken for "not set, use the default".
 func ints(p *[]int) func(string) error {
 	return func(v string) error {
-		var out []int
+		out := []int{}
 		for _, item := range splitList(v) {
 			n, err := strconv.Atoi(item)
 			if err != nil {
@@ -564,7 +585,7 @@ func ParseHeaders(s string) (http.Header, error) {
 		if !ok || !validHeaderName(name) {
 			return nil, fmt.Errorf("header at position %d is not of the form \"Name: value\" with a valid name", position)
 		}
-		if err := validHeaderValue(value); err != nil {
+		if !validHeaderValue(value) {
 			return nil, fmt.Errorf("header %q at position %d has an invalid value", name, position)
 		}
 		for _, reserved := range []string{"Host", "Idempotency-Key", "X-Delivery-Id"} {
@@ -595,35 +616,14 @@ func validHeaderName(s string) bool {
 
 // validHeaderValue follows net/http's transport rule: no control characters
 // other than horizontal tab, and no DEL.
-func validHeaderValue(s string) error {
+func validHeaderValue(s string) bool {
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		if b == 0x7f || (b < 0x20 && b != '\t') {
-			return errors.New("control character in header value")
+			return false
 		}
 	}
-	return nil
-}
-
-// validateHeaderMap applies the transport rules to headers built
-// programmatically, not only to SINK_HEADERS text.
-func validateHeaderMap(h http.Header) error {
-	for name, values := range h {
-		if !validHeaderName(name) {
-			return fmt.Errorf("header name %q is not valid", name)
-		}
-		for _, reserved := range []string{"Host", "Idempotency-Key", "X-Delivery-Id"} {
-			if strings.EqualFold(name, reserved) {
-				return fmt.Errorf("header %s is set by the engine and cannot be overridden", reserved)
-			}
-		}
-		for _, v := range values {
-			if err := validHeaderValue(v); err != nil {
-				return fmt.Errorf("header %q has an invalid value", name)
-			}
-		}
-	}
-	return nil
+	return true
 }
 
 // sameOrigin compares scheme, host and effective port.
@@ -651,7 +651,14 @@ func effectivePort(u *url.URL) string {
 	return "80"
 }
 
-func maxInt() int { return int(^uint(0) >> 1) }
+// validPort accepts an absent port. url.Parse checks only that it is digits.
+func validPort(p string) bool {
+	if p == "" {
+		return true
+	}
+	n, err := strconv.ParseUint(p, 10, 16)
+	return err == nil && n > 0
+}
 
 // ParseSize understands plain bytes ("1048576") and KB/MB/GB (decimal) or
 // KiB/MiB/GiB (binary) suffixes, case-insensitive.

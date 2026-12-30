@@ -11,40 +11,43 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"unicode/utf8"
 
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/sink"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
 
-// attempt is one pass of ProcessFile over a file. It owns the open data file,
-// the checkpoint and the dead-letter writer until release, and only the
-// goroutine running ProcessFile touches it: deliveries run concurrently but
-// report back through results.
+// attempt is one pass over a file. It owns the open data file, the checkpoint
+// and the dead-letter writer until release, and only the goroutine running
+// Processor.process touches it: deliveries run concurrently but report back
+// through results.
 //
 // Progress is a contiguous prefix of the file. handled is the last line of
 // that prefix and saved the last one made durable. Lines beyond the prefix
 // that are already dealt with wait in settled until the prefix reaches them.
 type attempt struct {
-	p    *Processor
-	ctx  context.Context
+	p *Processor
+	// stop asks the attempt to start nothing new: no line, no retry, no probe.
+	// ctx aborts the deliveries in flight; it is never cancelled before stop.
+	stop, ctx context.Context
+
 	path string
 	name string
 	log  *slog.Logger
 
-	ck  *Checkpoint
+	ck  *Checkpoint // nil when there is no room on the disk to create it
 	f   *os.File
 	bad *badWriter
 	lr  *lineReader
 
-	done     uint64 // durable checkpoint found when the attempt started
+	done     uint64 // prefix already dealt with when the attempt started
 	handled  uint64 // contiguous prefix dealt with
 	saved    uint64 // prefix made durable
+	recorded uint64 // prefix saved, or only remembered because the disk is full
 	nextSave uint64
 	lineNo   uint64 // last line read
-	// startedMax is the highest line handed to the sink or decided. The
-	// evidence search never reads past the line after it.
-	startedMax uint64
 
 	settled   map[uint64]bool   // beyond handled: true delivered, false dead-lettered
 	decisions map[uint64]string // dead-letter reasons beyond saved
@@ -58,6 +61,7 @@ type attempt struct {
 	inflight int
 	failed   map[uint64]error // transient delivery failures of this attempt
 
+	noRoom      bool  // the disk is full: the checkpoint is only in memory
 	dlErr       error // dead letters could not be made durable
 	persistErr  error // the checkpoint could not be made durable
 	internalErr error // the sink implementation failed
@@ -66,29 +70,39 @@ type attempt struct {
 	atEOF       bool
 
 	// Giving up on a line that keeps stalling its file (MaxLineAttempts).
-	suspect         uint64
-	rounds          int
-	poison          *outcome
-	probing         bool // looking for one real delivery after the suspect failed
-	probed          bool // this attempt already used its evidence opportunity
-	evidenceInCarry bool
+	suspect uint64
+	rounds  int
+	poison  *outcome // the suspect, once it has failed in this attempt too
 }
 
 // openAttempt opens the checkpoint (importing a valid v1 one), the data file
 // and the dead-letter writer, and loads what an earlier attempt of this
 // process dealt with beyond the checkpoint.
-func (p *Processor) openAttempt(ctx context.Context, path, name string, log *slog.Logger) (*attempt, error) {
-	ck, done, err := OpenCheckpoint(path + spool.CheckpointExt)
+func (p *Processor) openAttempt(stop, ctx context.Context, path, name string, log *slog.Logger) (*attempt, error) {
+	ck, saved, err := p.openCheckpoint(path + spool.CheckpointExt)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRetryLater, err)
+		if _, serr := os.Lstat(path + spool.CheckpointExt); !fsutil.IsNoSpace(err) || !errors.Is(serr, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %v", ErrRetryLater, err)
+		}
+		// There was no checkpoint and there is no room for a new one: the file
+		// starts from its first line, without one (see persist).
+		ck, saved = nil, 0
 	}
+	done := saved
 	if done == 0 {
 		if n, ok := legacyCheckpoint(path, p.o.MaxLineSize); ok && n > 0 {
-			if err := ck.Save(n); err != nil {
+			err := errNoCheckpoint
+			if ck != nil {
+				err = ck.Save(n)
+			}
+			switch {
+			case err == nil:
+				saved = n
+			case !fsutil.IsNoSpace(err):
 				_ = ck.Close()
 				return nil, fmt.Errorf("%w: import legacy checkpoint: %v", ErrFinalizePending, err)
 			}
-			done = n
+			done = n // without room for ours, the v1 checkpoint stays the proof
 			log.Info("imported v1 checkpoint", "lines", n)
 		}
 	}
@@ -97,18 +111,20 @@ func (p *Processor) openAttempt(ctx context.Context, path, name string, log *slo
 		_ = ck.Close()
 		return nil, fmt.Errorf("%w: open file: %v", ErrRetryLater, err)
 	}
+	carried, unsaved := p.takeCarry(path)
+	done = max(done, unsaved)
 	a := &attempt{
-		p: p, ctx: ctx, path: path, name: name, log: log,
+		p: p, stop: stop, ctx: ctx, path: path, name: name, log: log,
 		ck: ck, f: f,
 		bad: &badWriter{
 			path: filepath.Join(p.o.FailedDir, name+spool.BadExt), dir: p.o.FailedDir,
-			listExists: true, src: f, note: p.o.FailedNote, reserve: p.o.FailedReserve,
+			src: f, note: p.o.FailedNote, reserve: p.o.FailedReserve,
 		},
 		lr:            newLineReader(f, p.o.MaxLineSize),
 		done:          done,
-		saved:         done,
+		saved:         saved,
+		recorded:      done,
 		nextSave:      done + p.interval,
-		startedMax:    done,
 		settled:       map[uint64]bool{},
 		decisions:     map[uint64]string{},
 		durable:       map[uint64]bool{},
@@ -116,7 +132,7 @@ func (p *Processor) openAttempt(ctx context.Context, path, name string, log *slo
 		results:       make(chan outcome, p.o.Concurrency+1),
 		failed:        map[uint64]error{},
 	}
-	a.carryLoad = p.takeCarry(path)
+	a.carryLoad = carried
 	for n, mark := range a.carryLoad {
 		if n <= done {
 			continue
@@ -139,12 +155,6 @@ func (p *Processor) openAttempt(ctx context.Context, path, name string, log *slo
 		log.Info("resuming file", "from_line", done+1)
 	}
 	a.suspect, a.rounds = p.suspectLine(path, done)
-	for n := range a.settled {
-		a.startedMax = max(a.startedMax, n)
-	}
-	for n := range a.decisions {
-		a.startedMax = max(a.startedMax, n)
-	}
 	return a, nil
 }
 
@@ -158,20 +168,13 @@ func (a *attempt) scan() {
 
 // step reads and handles one line. It reports whether the scan goes on.
 func (a *attempt) step() bool {
-	// A run of settled carry needs no network results below; still collect
-	// the suspect before scanning past its window.
-	if a.suspect > a.handled && a.lineNo >= a.handled+a.p.window+1 {
+	// Nothing past the line after the window is read before the suspect is dealt
+	// with: that line is the last one that may tell whether to give up on it.
+	if a.suspect > a.handled && a.lineNo > a.handled+a.p.window {
 		a.drain()
 		if a.stopping() {
-			if a.poison != nil && len(a.failed) == 1 && a.dlErr == nil && a.persistErr == nil && a.internalErr == nil && !a.canceled {
-				a.stopForEvidence()
-			}
 			return false
 		}
-	}
-	if a.probing && a.lineNo >= a.evidenceLimit() {
-		a.stopForEvidence()
-		return false
 	}
 	line, tooLong, terminated, err := a.lr.next()
 	if errors.Is(err, io.EOF) {
@@ -203,22 +206,22 @@ func (a *attempt) step() bool {
 	// Concurrency of the prefix.
 	a.collect()
 	for n > a.handled+a.p.window && a.inflight > 0 {
-		a.settle(<-a.results)
+		select {
+		case o := <-a.results:
+			a.settle(o)
+		case <-a.stop.Done():
+			a.canceled = true
+			return false
+		}
 	}
 	if a.stopping() {
 		a.drain()
-		if a.persistErr != nil || a.dlErr != nil || a.canceled || a.internalErr != nil {
+		if !a.undecided() || a.stop.Err() != nil {
 			return false
 		}
-		if a.poison == nil || a.probed || len(a.failed) != 1 || a.ctx.Err() != nil {
-			return false
-		}
-		a.probing = true
-	}
-	if a.probing {
 		return a.evidence(n, line, tooLong, terminated)
 	}
-	if a.ctx.Err() != nil {
+	if a.stop.Err() != nil {
 		a.canceled = true
 		return false
 	}
@@ -297,7 +300,7 @@ func (a *attempt) deadLetterOversize(n uint64, terminated bool) error {
 	}
 	a.decisions[n] = reason
 	delete(a.durable, n)
-	if err := a.bad.writeFrom(n, reason, a.path, a.lr.start, a.lr.size); err != nil {
+	if err := a.bad.writeFrom(n, reason, a.lr.start, a.lr.size); err != nil {
 		return fmt.Errorf("%w: line %d: %v", errDeadLetters, n, err)
 	}
 	return nil
@@ -308,11 +311,10 @@ func (a *attempt) deadLetterOversize(n uint64, terminated bool) error {
 func (a *attempt) dispatch(n uint64, line []byte) {
 	lp := a.p.copyLine(line)
 	key := a.key(n)
-	a.startedMax = max(a.startedMax, n)
 	a.inflight++
-	p, ctx, results := a.p, a.ctx, a.results
+	p, stop, ctx, results := a.p, a.stop, a.ctx, a.results
 	go func() {
-		err := p.deliver(ctx, key, *lp)
+		err := p.deliver(stop, ctx, key, *lp)
 		results <- outcome{lineNo: n, err: err, line: lp}
 	}()
 }
@@ -334,19 +336,34 @@ func (a *attempt) collect() {
 	}
 }
 
-// drain waits for every delivery still in flight.
+// drain waits for every delivery still in flight. If a shutdown is requested it
+// first saves what is already known: the deliveries may take the whole drain
+// time, and a supervisor may not wait that long.
 func (a *attempt) drain() {
+	stop := a.stop.Done()
 	for a.inflight > 0 {
-		a.settle(<-a.results)
+		select {
+		case o := <-a.results:
+			a.settle(o)
+		case <-stop:
+			stop = nil
+			a.checkpoint()
+		}
 	}
 }
 
 // settle records the outcome of one delivery and advances the prefix.
 func (a *attempt) settle(o outcome) {
 	a.inflight--
+	a.record(o)
+}
+
+// record is settle for a delivery that was not sent through dispatch. It takes
+// over the buffer of the line.
+func (a *attempt) record(o outcome) {
 	switch {
 	case o.err == nil:
-		a.p.o.Metrics.Delivered.Add(1)
+		a.p.noteDelivered()
 		a.settled[o.lineNo] = true
 	case sink.IsPermanent(o.err):
 		a.log.Warn("message rejected for good by the sink", "line", o.lineNo, "err", o.err)
@@ -357,8 +374,8 @@ func (a *attempt) settle(o outcome) {
 		}
 	case sink.IsInternal(o.err):
 		a.internalErr = o.err
-	case a.ctx.Err() != nil:
-		a.canceled = true
+	case a.stop.Err() != nil:
+		a.canceled = true // cut short: not a verdict on the message
 	default:
 		a.failed[o.lineNo] = o.err
 		if o.lineNo == a.suspect {
@@ -375,6 +392,12 @@ func (a *attempt) stopping() bool {
 	return len(a.failed) > 0 || a.dlErr != nil || a.canceled || a.persistErr != nil || a.internalErr != nil
 }
 
+// undecided reports whether the suspect has failed again and nothing else is
+// wrong: evidence about the destination can then decide its fate.
+func (a *attempt) undecided() bool {
+	return a.poison != nil && a.readErr == nil && a.dlErr == nil && !a.canceled && a.persistErr == nil && a.internalErr == nil
+}
+
 // advance moves the prefix over the settled lines and saves a checkpoint every
 // CheckpointInterval lines.
 func (a *attempt) advance() {
@@ -384,7 +407,15 @@ func (a *attempt) advance() {
 		}
 		a.handled++
 	}
-	if a.handled < a.nextSave || a.dlErr != nil || a.persistErr != nil {
+	if a.handled >= a.nextSave {
+		a.checkpoint()
+	}
+}
+
+// checkpoint saves the prefix and records why it could not, which stops the
+// attempt.
+func (a *attempt) checkpoint() {
+	if a.dlErr != nil || a.persistErr != nil {
 		return
 	}
 	a.nextSave = a.handled + a.p.interval
@@ -395,6 +426,38 @@ func (a *attempt) advance() {
 			a.persistErr = err
 		}
 	}
+}
+
+// errNoCheckpoint stands for the checkpoint of an attempt that could not
+// create one.
+var errNoCheckpoint = fmt.Errorf("no room to create the checkpoint: %w", syscall.ENOSPC)
+
+// persist records that the first n lines are dealt with.
+//
+// On a full disk the checkpoint cannot be written, and what makes room is
+// removing files like this one: refusing to go on without a checkpoint would
+// keep the disk full for ever. The prefix is then only remembered in memory.
+// Nothing is lost by that, because every message of the prefix is delivered or
+// durable in failed/; a crash meanwhile delivers it again from the last saved
+// line. Every later save tries again, so progress is durable as soon as there
+// is room. No other error is tolerated.
+func (a *attempt) persist(n uint64) error {
+	err := errNoCheckpoint
+	if a.ck != nil {
+		err = a.p.saveCheckpoint(a.ck, n)
+	}
+	switch {
+	case err == nil:
+		a.saved = n
+	case !fsutil.IsNoSpace(err):
+		return err
+	case !a.noRoom:
+		a.noRoom = true
+		a.log.Warn("no space left to save the checkpoint; delivering without it, so a crash would repeat what follows the last saved line",
+			"saved_line", a.saved, "err", err)
+	}
+	a.recorded = n
+	return nil
 }
 
 // save makes the dead letters durable, then the checkpoint of the prefix.
@@ -415,19 +478,18 @@ func (a *attempt) save() error {
 			a.p.o.Metrics.DeadLettered.Add(1)
 		}
 	}
-	if err := a.p.saveCheckpoint(a.ck, a.handled); err != nil {
+	if err := a.persist(a.handled); err != nil {
 		return err
 	}
-	a.saved = a.handled
-	// Keep what is beyond the durable checkpoint; drop what it already
-	// covers so a long file does not accumulate memory.
+	// Keep what is beyond the recorded prefix; drop what it already covers so
+	// a long file does not accumulate memory.
 	for n := range a.settled {
-		if n <= a.saved {
+		if n <= a.recorded {
 			delete(a.settled, n)
 		}
 	}
 	for n := range a.decisions {
-		if n <= a.saved {
+		if n <= a.recorded {
 			delete(a.decisions, n)
 			delete(a.durable, n)
 		}
@@ -436,141 +498,107 @@ func (a *attempt) save() error {
 }
 
 // evidence handles a line read while looking for proof, produced after the
-// suspect failed, that the destination accepts traffic: one real delivery of
-// a later line. A line that can never be delivered proves nothing, so it is
-// dead-lettered as usual and the search goes on. If its dead letter cannot be
-// made durable the attempt stops; the line is never offered to the sink.
+// suspect failed, that the destination accepts traffic: one real delivery of a
+// later line. A line that can never be delivered, or that fails too, proves
+// nothing, and the search goes on with the next one until the window ends.
 func (a *attempt) evidence(n uint64, line []byte, tooLong, terminated bool) bool {
-	if n > a.evidenceLimit() {
-		return false
-	}
 	if a.reject(n, line, tooLong, terminated) {
-		return a.dlErr == nil
+		return a.undecided()
 	}
-	a.probing = false
-	a.probed = true
-	a.startedMax = max(a.startedMax, n)
-	err := a.p.deliver(a.ctx, a.key(n), line)
-	if err == nil {
-		a.p.o.Metrics.Delivered.Add(1)
-		a.settled[n] = true
-		a.advance()
-		a.giveUp("delivery")
+	lp := a.p.copyLine(line)
+	err := a.p.deliver(a.stop, a.ctx, a.key(n), line)
+	a.record(outcome{lineNo: n, err: err, line: lp})
+	switch {
+	case !a.undecided():
+		return false
+	case err != nil:
 		return true
 	}
-	switch {
-	case sink.IsPermanent(err):
-		if derr := a.deadLetter(n, err.Error(), line); derr != nil {
-			a.dlErr = derr
-		} else {
-			a.settled[n] = false
-			a.advance()
-		}
-	case sink.IsInternal(err):
-		a.internalErr = err
-	case a.ctx.Err() != nil:
-		a.canceled = true
+	a.giveUp("delivery")
+	return !a.stopping()
+}
+
+// decideSuspect spends the last opportunity of a suspect that is still undecided
+// when the scan stops. Every later line that could have been the evidence was
+// settled earlier or fails too, so only the probe is left. It reports whether
+// the scan has to go on: the suspect may have been all that held it, before the
+// rest of the file was read.
+func (a *attempt) decideSuspect() bool {
+	if !a.undecided() {
+		return false
 	}
-	a.giveUp("")
+	if a.probe() && !a.giveUp("probe") {
+		a.p.probeSpent.Store(false) // its word was not used
+	}
+	if a.undecided() {
+		a.p.o.Metrics.GiveUpWithoutEvidence.Add(1)
+	}
+	return !a.atEOF && !a.stopping()
+}
+
+// probe asks the sink whether the destination accepts traffic. A good answer
+// counts only once per real delivery (see Processor.probeSpent).
+func (a *attempt) probe() bool {
+	if a.stop.Err() != nil {
+		a.canceled = true
+		return false
+	}
+	prober, ok := a.p.o.Sink.(sink.Prober)
+	if !ok {
+		return false
+	}
+	if !a.p.probeSpent.CompareAndSwap(false, true) {
+		a.log.Warn("not asking the probe again: nothing has been delivered since a message was given up on its word", "line", a.poison.lineNo)
+		return false
+	}
+	err := safeProbe(prober, a.stop) // it delivers nothing: a shutdown need not wait for it
+	if err == nil {
+		return true
+	}
+	a.p.probeSpent.Store(false)
+	if sink.IsInternal(err) {
+		a.internalErr = err
+	}
 	return false
 }
 
-// evidenceLimit is the last line the evidence search may read: one past the
-// highest line already started, and never beyond the delivery window.
-func (a *attempt) evidenceLimit() uint64 {
-	return min(a.startedMax+1, a.handled+a.p.window+1)
-}
-
-// stopForEvidence records, as the scan stops, whether every line that could
-// serve as evidence was carried from an earlier attempt (and so cannot be sent
-// again) and whether the file ends here, without reading another record.
-func (a *attempt) stopForEvidence() {
-	a.evidenceInCarry = true
-	for n := a.poison.lineNo + 1; n <= a.evidenceLimit(); n++ {
-		if _, ok := a.carryLoad[n]; !ok {
-			a.evidenceInCarry = false
-			break
-		}
+// giveUp ends the wait for the suspect once there is evidence that the
+// destination accepts traffic: a later message that it took, or the probe. All
+// the failures seen until now may belong to an outage that has just ended, so
+// the suspect is sent once more, and it is only dead-lettered if it fails after
+// the evidence too. It reports whether it was.
+func (a *attempt) giveUp(evidence string) bool {
+	n, line := a.poison.lineNo, a.poison.line
+	a.poison = nil
+	delete(a.failed, n)
+	a.record(outcome{lineNo: n, err: a.p.deliver(a.stop, a.ctx, a.key(n), *line), line: line})
+	a.p.clearStall(a.path)
+	if !a.undecided() {
+		return false // delivered after all, rejected for good, or interrupted
 	}
-	_, err := a.lr.br.Peek(1)
-	a.atEOF = errors.Is(err, io.EOF)
-	if err != nil && !a.atEOF {
-		a.readErr = err
-	}
-}
-
-// giveUp dead-letters the suspect after evidence that the destination accepted
-// a later real delivery or an explicit probe. Without a source it only counts
-// a round that ended with no safe decision.
-func (a *attempt) giveUp(source string) {
-	if a.poison == nil || a.dlErr != nil || a.persistErr != nil || a.readErr != nil || a.canceled || a.internalErr != nil {
-		return
-	}
-	if a.ctx.Err() != nil {
-		a.canceled = true
-		return
-	}
-	if source == "" {
-		a.p.o.Metrics.GiveUpWithoutEvidence.Add(1)
-		return
-	}
+	err := a.poison.err
 	reason := fmt.Sprintf("gave up: the message stalled its file %d times while %s evidence showed the destination accepting traffic; last error: %v",
-		a.rounds+1, source, a.poison.err)
-	if err := a.deadLetter(a.poison.lineNo, reason, *a.poison.line); err != nil {
-		a.dlErr = err
-		return
+		a.rounds+1, evidence, err)
+	if derr := a.deadLetter(n, reason, *line); derr != nil {
+		a.dlErr = derr
+		return false
 	}
 	a.log.Error("message given up on and dead-lettered after fresh evidence",
-		"line", a.poison.lineNo, "rounds", a.rounds+1, "evidence", source, "err", a.poison.err)
+		"line", n, "rounds", a.rounds+1, "evidence", evidence, "err", err)
 	a.p.o.Metrics.GivenUp.Add(1)
-	a.p.o.Metrics.GivenUpEvidence.Add(source, 1)
-	a.settled[a.poison.lineNo] = false
-	delete(a.failed, a.poison.lineNo)
-	a.p.freeLine(a.poison.line)
+	a.p.o.Metrics.GivenUpEvidence.Add(evidence, 1)
+	a.settled[n] = false
+	delete(a.failed, n)
+	a.p.freeLine(line)
 	a.poison = nil
-	a.p.clearStall(a.path)
 	a.advance()
+	return true
 }
 
-// probeDestination asks the sink for explicit evidence when no later line can
-// provide it. It runs at most once per attempt.
-func (a *attempt) probeDestination() {
-	if a.probed {
-		return
-	}
-	a.probed = true
-	if a.ctx.Err() != nil {
-		a.canceled = true
-		return
-	}
-	if prober, ok := a.p.o.Sink.(sink.Prober); ok {
-		if err := safeProbe(prober, a.ctx); err == nil {
-			a.giveUp("probe")
-			return
-		} else if sink.IsInternal(err) {
-			a.internalErr = err
-		}
-	}
-	if a.ctx.Err() != nil {
-		a.canceled = true
-		return
-	}
-	a.giveUp("")
-}
-
-// finish decides the attempt once the scan is over. It spends the last
-// evidence opportunity on a suspect, keeps in memory what lies beyond the
-// checkpoint, and either reports why the file stays or finalizes and removes
-// it. Every path releases the open files exactly once.
+// finish ends the attempt once the scan is over. It keeps in memory what lies
+// beyond the checkpoint, and either reports why the file stays or finalizes and
+// removes it. Every path releases the open files exactly once.
 func (a *attempt) finish(gcPath string) error {
-	if a.poison != nil && !a.probed && len(a.failed) == 1 && a.readErr == nil &&
-		a.persistErr == nil && a.dlErr == nil && a.internalErr == nil && !a.canceled {
-		if a.atEOF || a.evidenceInCarry {
-			a.probeDestination()
-		} else {
-			a.giveUp("")
-		}
-	}
 	if a.poison != nil {
 		a.p.freeLine(a.poison.line)
 	}
@@ -594,7 +622,7 @@ func (a *attempt) finish(gcPath string) error {
 			return err
 		}
 		a.release()
-		return a.ctx.Err()
+		return a.stop.Err()
 	case a.readErr != nil:
 		if err := a.savePartial(); err != nil {
 			return err
@@ -616,29 +644,35 @@ func (a *attempt) finish(gcPath string) error {
 		// The checkpoint claims more lines than the file now holds. Never
 		// delete the file or advance past the inconsistency.
 		return a.postpone(fmt.Errorf("checkpoint covers %d lines but the file has %d", a.done, a.lineNo))
-	case a.handled != a.lineNo:
+	case a.handled != a.lineNo || !a.atEOF:
+		// Only a file that was read to its end, and whose every line is dealt
+		// with, may be removed below. Nothing should lead here.
 		if err := a.savePartial(); err != nil {
 			return err
 		}
-		return a.postpone(fmt.Errorf("internal error: %d of %d lines handled", a.handled, a.lineNo))
+		return a.postpone(fmt.Errorf("internal error: %d of %d lines handled, end of file reached = %v", a.handled, a.lineNo, a.atEOF))
 	}
 	a.p.clearStall(a.path)
 
 	// The final checkpoint must be durable before the file name stops being
 	// enqueueable. If it is not, the file stays and the next attempt finalizes
-	// without calling the sink again.
-	if err := a.save(); err != nil {
-		a.remember()
+	// without calling the sink again. Only a full disk is different: see
+	// persist.
+	err := a.save()
+	a.remember() // until the file is gone: its checkpoint may not be on disk
+	a.release()
+	if err != nil {
 		a.log.Error("cannot make the final checkpoint durable; keeping the file", "err", err)
-		a.release()
 		return fmt.Errorf("%w: %v", ErrFinalizePending, err)
 	}
-	a.release()
 	a.log.Info("file processed", "lines", a.lineNo)
 
 	if err := a.p.rename(a.path, gcPath); err != nil {
-		a.log.Warn("cannot rename processed file to its cleanup name", "err", err)
-		return fmt.Errorf("%w: %v", ErrCleanupPending, err)
+		if !fsutil.IsNoSpace(err) {
+			a.log.Warn("cannot rename processed file to its cleanup name", "err", err)
+			return fmt.Errorf("%w: %v", ErrCleanupPending, err)
+		}
+		gcPath = a.path // no room even for another name: remove it as it is
 	}
 	return a.p.finishCleanup(gcPath, a.path+spool.CheckpointExt, a.log)
 }
@@ -661,7 +695,7 @@ func (a *attempt) savePartial() error {
 // remember keeps in memory the lines dealt with beyond the durable checkpoint,
 // so the next attempt neither sends them again nor loses their decisions.
 func (a *attempt) remember() {
-	a.p.carryOver(a.path, a.settled, a.decisions, a.durable, a.saved)
+	a.p.carryOver(a.path, a.settled, a.decisions, a.durable, a.saved, a.recorded)
 }
 
 func (a *attempt) release() {

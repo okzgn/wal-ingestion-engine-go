@@ -8,6 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// syncFlag opens a file to flush it.
+const syncFlag = os.O_RDONLY
+
 // SyncDir flushes the directory entry changes (create/rename/remove) of dir
 // to stable storage. Without it a file whose data was fsynced can still
 // vanish after a power loss on some filesystems.

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/backoff"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/spool"
 )
@@ -25,8 +27,15 @@ type Runner struct {
 	MaxFileAttempts int
 	RetryBase       time.Duration // first delay before a postponed file is retried
 	RetryMax        time.Duration // cap of that delay
-	Logger          *slog.Logger
-	Metrics         *metrics.Metrics
+
+	// DrainTimeout is how long the deliveries in flight may still take once the
+	// context of Run is cancelled; the ones left are then aborted. An aborted
+	// delivery may have reached the destination, so the next start repeats it.
+	// 0 aborts them at once.
+	DrainTimeout time.Duration
+
+	Logger  *slog.Logger
+	Metrics *metrics.Metrics
 
 	mu           sync.Mutex
 	attempts     map[string]int
@@ -37,7 +46,7 @@ type Runner struct {
 }
 
 // Run starts the workers and blocks until ctx is cancelled and every worker has
-// finished its current line and checkpointed.
+// finished the deliveries it had in flight (see DrainTimeout) and checkpointed.
 func (r *Runner) Run(ctx context.Context) {
 	if r.Workers <= 0 {
 		r.Workers = 1
@@ -60,18 +69,28 @@ func (r *Runner) Run(ctx context.Context) {
 	r.stalledAt = map[string]uint64{}
 	r.quarantining = map[string]bool{}
 
+	deliveries := ctx
+	if r.DrainTimeout > 0 {
+		var abort context.CancelFunc
+		deliveries, abort = context.WithCancel(context.WithoutCancel(ctx))
+		defer abort()
+		defer context.AfterFunc(ctx, func() { time.AfterFunc(r.DrainTimeout, abort) })()
+	}
+
 	var wg sync.WaitGroup
 	for i := 0; i < r.Workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.worker(ctx)
+			r.worker(ctx, deliveries)
 		}()
 	}
 	wg.Wait()
 }
 
-func (r *Runner) worker(ctx context.Context) {
+// worker processes files until ctx is cancelled. The deliveries it starts are
+// only aborted by the second context.
+func (r *Runner) worker(ctx, deliveries context.Context) {
 	for {
 		path, ok := r.Spool.Disp.Next(ctx)
 		if !ok {
@@ -81,7 +100,7 @@ func (r *Runner) worker(ctx context.Context) {
 			r.retryQuarantine(path)
 			continue
 		}
-		err := r.Proc.ProcessFile(ctx, path)
+		err := r.Proc.process(ctx, deliveries, path)
 		switch {
 		case err == nil:
 			r.Spool.Disp.Done(path)
@@ -93,8 +112,8 @@ func (r *Runner) worker(ctx context.Context) {
 			// Everything was delivered; only the removal is left. It is retried
 			// without counting as a failed attempt: a delivered file must never
 			// end up quarantined in failed/.
-			delay := Backoff(r.bumpCleanup(path), r.RetryBase, r.RetryMax)
-			r.Logger.Warn("processed file not removed yet", "file", path, "retry_in", delay, "err", err)
+			delay := backoff.Delay(r.bumpCleanup(path), r.RetryBase, r.RetryMax)
+			r.Logger.Warn("processed file not removed yet", "file", filepath.Base(path), "retry_in", delay, "err", err)
 			r.Spool.Disp.Requeue(path, delay)
 		default:
 			var se *StallError
@@ -102,20 +121,20 @@ func (r *Runner) worker(ctx context.Context) {
 				r.Metrics.FilesPostponed.Add(1)
 				n := r.bumpDelivery(path, se)
 				if r.MaxFileAttempts > 0 && n >= r.MaxFileAttempts {
-					r.Logger.Error("giving up on file; moving it to failed/", "file", path, "attempts", n, "err", err)
+					r.Logger.Error("giving up on file; moving it to failed/", "file", filepath.Base(path), "attempts", n, "err", err)
 					r.markQuarantining(path)
 					r.retryQuarantine(path)
 					continue
 				}
-				delay := Backoff(n, r.RetryBase, r.RetryMax)
-				r.Logger.Warn("file postponed on a delivery stall", "file", path, "attempt", n, "retry_in", delay, "err", err)
+				delay := backoff.Delay(n, r.RetryBase, r.RetryMax)
+				r.Logger.Warn("file postponed on a delivery stall", "file", filepath.Base(path), "attempt", n, "retry_in", delay, "err", err)
 				r.Spool.Disp.Requeue(path, delay)
 				continue
 			}
 			// Operational failure: a different backoff, no delivery counter.
 			n := r.bumpOperational(path)
-			delay := Backoff(n, r.RetryBase, r.RetryMax)
-			r.Logger.Warn("file postponed by an operational failure", "file", path, "attempt", n, "retry_in", delay, "err", err)
+			delay := backoff.Delay(n, r.RetryBase, r.RetryMax)
+			r.Logger.Warn("file postponed by an operational failure", "file", filepath.Base(path), "attempt", n, "retry_in", delay, "err", err)
 			r.Spool.Disp.Requeue(path, delay)
 		}
 	}
@@ -139,12 +158,12 @@ func (r *Runner) markQuarantining(path string) {
 func (r *Runner) retryQuarantine(path string) {
 	n := r.bumpOperational(path)
 	if err := r.Spool.Quarantine(path); err != nil {
-		delay := Backoff(n, r.RetryBase, r.RetryMax)
-		r.Logger.Error("cannot quarantine file; preserving it and retrying", "file", path, "retry_in", delay, "err", err)
+		delay := backoff.Delay(n, r.RetryBase, r.RetryMax)
+		r.Logger.Error("cannot quarantine file; preserving it and retrying", "file", filepath.Base(path), "retry_in", delay, "err", err)
 		r.Spool.Disp.Requeue(path, delay)
 		return
 	}
-	r.Logger.Error("file moved to failed/", "file", path)
+	r.Logger.Error("file moved to failed/", "file", filepath.Base(path))
 	r.forget(path)
 	r.Proc.Forget(path)
 }

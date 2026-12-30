@@ -1,6 +1,95 @@
 # Changelog
 
-## v3.0.2 — unreleased
+## v3.1.0 — 2026-12-30
+
+**If you set `SINK_PROBE_URL`, upgrade now:** every v3.0 release can delete messages that it never delivered
+(see *Fixed*). The on-disk formats do not change. Read *Changed* before upgrading.
+
+### Added
+
+* `MIN_FREE_BYTES` (`64MiB` by default, `0` = no limit): while the filesystem of `DATA_DIR` has less than
+  this free the engine answers `503 disk_low`, so checkpoints and dead letters always have room. **A volume
+  of about that size or smaller must lower it**, or it accepts nothing. New series: `disk_low` and
+  `disk_free_bytes`.
+* The `slack` scheme answers the `url_verification` request with its challenge. The scheme was documented, but
+  Slack could not register a URL against the engine (`TestHandler_SlackURLVerification`).
+* `connections_open` and `connections_refused`, and a warning when connections are refused above
+  `MAX_CONNECTIONS` or cannot be accepted. Nothing showed it before (`TestConnections_RefusalsAreVisible`).
+* The README in Spanish: `README.es.md`.
+
+### Changed
+
+* Settings that were ignored, or that broke something later, are now refused at startup: an `ENDPOINT` that no
+  request can match (a query, a fragment, a space, characters that need encoding); a `SINK_URL` with spaces around
+  it or an impossible port; `SINK_AUTHORIZATION`, `SINK_HEADERS` or `SINK_KEY_JSON_POINTER` without `SINK_URL`;
+  `WEBHOOK_SIGNATURE_HEADER` without `WEBHOOK_SECRET`; a zone in `TRUSTED_PROXIES`; a `COMMIT_LINGER` not below
+  `ACK_TIMEOUT`; a `QUEUE_SIZE` above `1048576`. `ADMIN_PPROF` with an `ADMIN_ADDR` that is not loopback was
+  already refused, now with exit code `2` like the rest.
+* A graceful stop lets the deliveries in flight finish, up to 90% of `SHUTDOWN_TIMEOUT`. With a backend
+  that hangs, a stop can now take 13.5 s with the defaults instead of ending at once: the supervisor's
+  stop timeout must be longer than `SHUTDOWN_TIMEOUT` (`docker stop` allows 10 s unless told otherwise).
+* The systemd unit does not start without `/etc/wal-ingestor/wal-ingestor.env`. Without it the engine ran with no
+  `SINK_URL`: it accepted messages and threw them away.
+* A request that arrives too slowly gets a `408 read_timeout`, which says that trying again makes sense, instead of
+  a `400`. An unsupported `Transfer-Encoding` gets a `400` instead of a `501`.
+* `RATE_LIMIT_PER_MINUTE` counts an IPv6 client by its /64 network. One customer owns all its addresses, so
+  counting them one by one was no limit.
+* New warnings: white space around `WEBHOOK_SECRET`, a proxy that hides its clients from the rate limit (it sends
+  `address:port`, for instance), a `TRUSTED_PROXIES` that trusts everybody. A data file that disappears from
+  `processing/` before it was finished is logged as an error. Every log line names files without their directory.
+* CI also checks what only Windows compiles, and starts the systemd unit and the image and sends a message through
+  them. A release moves `latest`, `3` and `3.1` only after its image has been seen to run.
+
+### Fixed
+
+* **Lost messages with `SINK_PROBE_URL` (v3.0.0 to v3.0.2).** When the engine gave up on a message on the word of
+  the probe, it could remove the file without having read the rest of it. A log line with `evidence=probe`, or
+  `probe` in `given_up_evidence`, tells whether it may have happened to you
+  (`TestProcessor_GivingUpByProbeKeepsTheRestOfTheFile`). A file is now removed only after it was read to its end.
+* A good message could go to `failed/` when an outage ended between its last failure and the evidence that the
+  backend was up. It is now sent once more after the evidence (`TestProcessor_TheEndOfAnOutageCostsNoMessage`).
+* Two messages of a file that failed every time, close to each other, hid each other: neither was given up on, and
+  the file waited for ever (`TestProcessor_GivesUpOnSeveralMessagesOfOneWindow`,
+  `TestProcessor_LooksForEvidencePastAnotherFailure`).
+* A probe that answers `2xx` during an outage cost every message that was alone in its file. Its word now counts
+  only once after each real delivery (`TestProcessor_ProbeIsNotBelievedTwiceWithoutADelivery`).
+* With the disk full the engine stopped for good, even after the backend came back: it needed room for a
+  checkpoint before it could remove a delivered file, and removing files was the only way to make room
+  (`TestProcessor_FullDiskStillFinishesAndRemovesFiles`, `TestWriter_KeepsMinFreeOnTheDisk`).
+* Every graceful restart delivered again up to `WORKERS x SINK_CONCURRENCY` messages the backend already
+  had (`TestServe_GracefulRestartRepeatsNothing`).
+* Most senders never saw a `413`, nor any other refusal of a large body: the connection was closed with data still
+  arriving, which resets it, and the sender found a broken connection that looked worth retrying
+  (`TestRefusals_ReachASenderThatWritesFirst`).
+* The log quoted what it should not: the start of a request whose headers cannot be parsed, with its URL, its
+  signature and part of its body; and, in `failed/*.bad` too, up to 4 KiB of what a destination answers when it
+  does not speak HTTP, which can be the message itself (`TestHeaderErrors_DoNotLogTheRequest`,
+  `TestHTTP_ErrorsAreBoundedAndDoNotQuoteTheAnswer`, `TestRun_LibrariesDoNotLogWhatTheyQuote`).
+* A client that stalled its upload during a stop made the exit code `1`
+  (`TestServe_StalledUploadDoesNotFailTheStop`).
+* `SINK_PERMANENT_STATUSES=` means that no status is permanent, but the defaults were applied
+  (`TestNewSink_EmptyPermanentStatusesMeansNone`).
+* An HTTP/2 connection to the backend dropped without notice kept failing every delivery for over a minute
+  (`TestHTTP_ReplacesASilentlyDroppedHTTP2Connection`). Connecting to the backend counts against `SINK_TIMEOUT`.
+* A rotated file that could not be moved to `processing/` held back every later one
+  (`TestSpool_StuckHandoffDoesNotHoldTheOthers`).
+* A `.bad` file archived while the engine was stopped, as the README allows, could keep it from starting again. A
+  stop now leaves no `.bad.txn` behind, and a leftover one without its `.bad` is harmless
+  (`TestProcessor_NoJournalOutlivesAnAttempt`, `TestRecover_ArchivedDeadLettersDoNotStopTheStart`).
+* The engine refused to start in three more cases: after an operator removed a quarantined file whose
+  dead letters were never confirmed, below a read-only root without directory fsync such as squashfs, and
+  with some leftovers of v1 in `processing/`.
+* After a killed process and a power cut in a row, a file could stay in the backlog for ever with a checkpoint
+  ahead of it (`TestSpool_RecoverFlushesAFileBeforeItsLinesAreDelivered`).
+* `backlog_oldest_seconds` was the age of the file, which on a quiet engine is opened hours before its first
+  message: that message set off the alert at once. It is now the age of the message
+  (`TestSpool_OldestAgeIsThatOfTheMessages`).
+* On Windows, what a failed commit had written could not be cut off, so messages answered with a `503` were
+  delivered as well (`TestWriter_CutsOffAFailedCommit`); and a program that held a checkpoint open for an instant,
+  such as an antivirus, made the whole file wait (`TestWindowsRemoveDurableWaitsForAShortHold`).
+* `ingestor healthcheck -h` exits with 0.
+
+## v3.0.2 — 2026-12-29
 
 A security and correctness patch. No changes to the on-disk formats or the HTTP contract.
 

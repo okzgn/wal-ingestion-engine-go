@@ -4,13 +4,10 @@ package fsutil
 
 import "os"
 
-// rename moves oldPath to newPath. It is atomic; the callers make it durable
-// with SyncDir on both directories.
-func rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
-
-// renameNoReplace refuses to overwrite newPath. The spool has a single owner,
-// so checking first is enough; an existing destination is reported as such
-// instead of being swapped under another phase.
+// renameNoReplace moves oldPath to newPath but refuses to overwrite it. The
+// spool has a single owner, so checking first is enough; an existing destination
+// is reported as such instead of being swapped under another phase. The callers
+// make the rename durable with SyncDir on both directories.
 func renameNoReplace(oldPath, newPath string) error {
 	if _, err := os.Lstat(newPath); err == nil {
 		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: os.ErrExist}

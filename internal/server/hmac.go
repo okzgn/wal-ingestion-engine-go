@@ -31,15 +31,6 @@ const (
 	SchemeSlack   = signature.Slack
 )
 
-// ValidScheme reports whether name is a known signature scheme.
-func ValidScheme(name string) bool { return signature.Valid(name) }
-
-// SchemeHeaders returns the signature and timestamp headers a scheme reads,
-// after applying the configured overrides (empty = the scheme's own).
-func SchemeHeaders(scheme Scheme, signatureHeader, timestamp string) (sig, ts string) {
-	return signature.Headers(scheme, signatureHeader, timestamp)
-}
-
 // Verifier checks webhook signatures.
 type Verifier struct {
 	scheme    Scheme
@@ -49,24 +40,16 @@ type Verifier struct {
 	now       func() time.Time
 }
 
-// NewVerifier returns a Verifier for the generic scheme. useTimestamp enables
-// the replay check.
-func NewVerifier(secret string, useTimestamp bool, tolerance time.Duration) *Verifier {
-	return NewSchemeVerifier(SchemeGeneric, secret, useTimestamp, tolerance)
-}
-
-// NewSchemeVerifier returns a Verifier for scheme. useTimestamp only matters
-// for the generic scheme, where the timestamp header is optional. Callers that
-// pass configuration must validate the scheme first; an unknown scheme never
-// falls back to generic here.
-func NewSchemeVerifier(scheme Scheme, secret string, useTimestamp bool, tolerance time.Duration) *Verifier {
+// NewVerifier returns a Verifier for scheme. useTimestamp only matters for the
+// generic scheme, where the timestamp header is optional: it enables the replay
+// check. An unknown scheme never falls back to generic: it verifies nothing.
+func NewVerifier(scheme Scheme, secret string, useTimestamp bool, tolerance time.Duration) *Verifier {
 	if tolerance <= 0 {
 		tolerance = 5 * time.Minute
 	}
-	if scheme == "" {
-		scheme = SchemeGeneric
+	return &Verifier{
+		scheme: scheme, secret: []byte(secret), useTime: useTimestamp, tolerance: tolerance, now: time.Now,
 	}
-	return &Verifier{scheme: scheme, secret: []byte(secret), useTime: useTimestamp, tolerance: tolerance, now: time.Now}
 }
 
 // Verify validates signature (and timestamp, for the schemes that carry it in

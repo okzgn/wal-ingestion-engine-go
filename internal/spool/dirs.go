@@ -7,9 +7,7 @@ package spool
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/fsutil"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/walfile"
@@ -28,7 +26,6 @@ const (
 
 // Dirs are the spool directories.
 type Dirs struct {
-	Root       string
 	Ingestions string
 	Processing string
 	Failed     string
@@ -37,7 +34,6 @@ type Dirs struct {
 // NewDirs derives the spool layout from the data root.
 func NewDirs(root string) Dirs {
 	return Dirs{
-		Root:       root,
 		Ingestions: filepath.Join(root, "ingestions"),
 		Processing: filepath.Join(root, "processing"),
 		Failed:     filepath.Join(root, "failed"),
@@ -52,22 +48,6 @@ func (d Dirs) Create() error {
 		if err := fsutil.MkdirAllDurable(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
-		if info, err := os.Stat(dir); err != nil {
-			return fmt.Errorf("verify %s: %w", dir, err)
-		} else if !info.IsDir() {
-			return fmt.Errorf("%s is not a directory", dir)
-		}
 	}
 	return nil
-}
-
-// NewName builds a WAL file name (kept here for callers of the spool package).
-func NewName(now time.Time, seq uint64, pid int) string {
-	return walfile.NewName(now, seq, pid)
-}
-
-// TimeOf returns when the WAL file called name was created. It reports false
-// for a name that does not follow the v1 or v2 format.
-func TimeOf(name string) (time.Time, bool) {
-	return walfile.TimeOf(name)
 }

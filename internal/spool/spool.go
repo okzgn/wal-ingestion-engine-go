@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,12 +26,11 @@ import (
 // ErrLocked is returned when another instance already owns the data directory.
 var ErrLocked = errors.New("data directory is locked by another instance")
 
-// Options tunes the spool's measurement and observability.
+// Options tunes the spool.
 type Options struct {
 	// MaxFailedBytes enables the startup requirement for a reliable initial
 	// failed/ measurement when positive.
 	MaxFailedBytes int64
-	Metrics        *metrics.Metrics
 }
 
 // Spool ties the directories, the dispatcher and the instance lock together.
@@ -39,17 +39,17 @@ type Spool struct {
 	Disp *Dispatcher
 
 	log  *slog.Logger
-	met  *metrics.Metrics
 	lock *flock.Flock
 
 	// rename moves a file between spool directories; tests inject
 	// faults here. A data file is never replaced.
 	rename             func(oldPath, newPath string) error
 	syncDir            func(path string) error
+	syncFile           func(path string) error
 	retryMin, retryMax time.Duration
 
 	// handoff is the ordered list of closed files whose transition has been
-	// registered but not confirmed. It is owned by retryHandoff.
+	// registered but not confirmed. retryHandoff completes them.
 	handoffMu   sync.Mutex
 	handoff     []*handoffItem
 	wake        chan struct{}
@@ -82,12 +82,7 @@ type handoffItem struct {
 // Open creates the directories and takes the exclusive instance lock. A second
 // instance on the same directory would otherwise move the first one's active
 // file out from under it.
-func Open(root string, log *slog.Logger) (*Spool, error) {
-	return OpenWithOptions(root, log, Options{})
-}
-
-// OpenWithOptions is Open with explicit measurement and metrics options.
-func OpenWithOptions(root string, log *slog.Logger, o Options) (*Spool, error) {
+func Open(root string, log *slog.Logger, o Options) (*Spool, error) {
 	return openWith(root, log, o, nil)
 }
 
@@ -96,9 +91,6 @@ func OpenWithOptions(root string, log *slog.Logger, o Options) (*Spool, error) {
 func openWith(root string, log *slog.Logger, o Options, configure func(*Spool)) (*Spool, error) {
 	if log == nil {
 		log = slog.Default()
-	}
-	if o.Metrics == nil {
-		o.Metrics = metrics.New()
 	}
 	dirs := NewDirs(root)
 	if err := dirs.Create(); err != nil {
@@ -113,11 +105,12 @@ func openWith(root string, log *slog.Logger, o Options, configure func(*Spool)) 
 		return nil, fmt.Errorf("%w: %s", ErrLocked, root)
 	}
 	s := &Spool{
-		Dirs: dirs, Disp: NewDispatcherWithMetrics(o.Metrics), log: log, met: o.Metrics, lock: lock,
+		Dirs: dirs, Disp: NewDispatcher(), log: log, lock: lock,
 		rename: func(oldPath, newPath string) error {
 			return fsutil.RenameNoReplaceWithRetry(oldPath, newPath, 5)
 		},
 		syncDir:   fsutil.SyncDir,
+		syncFile:  fsutil.SyncFile,
 		retryMin:  time.Second,
 		retryMax:  30 * time.Second,
 		maxFailed: o.MaxFailedBytes,
@@ -128,7 +121,7 @@ func openWith(root string, log *slog.Logger, o Options, configure func(*Spool)) 
 		failedStop: make(chan struct{}),
 		failedDone: make(chan struct{}),
 	}
-	s.failed = newFailedTracker(dirs.Failed, o.Metrics, log)
+	s.failed = newFailedTracker(dirs.Failed, log)
 	if configure != nil {
 		configure(s)
 	}
@@ -136,14 +129,8 @@ func openWith(root string, log *slog.Logger, o Options, configure func(*Spool)) 
 	return s, nil
 }
 
-// FailedBytes is how much failed/ holds: dead letters and quarantined files.
-func (s *Spool) FailedBytes() int64 { return s.failed.Bytes() }
-
-// FailedSizeKnown reports whether the last measurement is recent enough to be
-// used for admission.
-func (s *Spool) FailedSizeKnown() bool { return s.failed.Known() }
-
-// FailedStats returns one snapshot of the measurement.
+// FailedStats returns how much failed/ holds (dead letters and quarantined
+// files), and whether the measurement is recent enough to be used for admission.
 func (s *Spool) FailedStats() metrics.FailedStats { return s.failed.Stats() }
 
 // NoteFailedSize publishes an engine write before it reaches the next scan.
@@ -161,89 +148,24 @@ func (s *Spool) ReserveFailedSize(path string, size int64) func(int64) {
 // is not part of the backlog.
 func (s *Spool) BacklogBytes() int64 { return s.Disp.BacklogBytes() }
 
-// BacklogFiles is the number of files not yet fully processed.
-func (s *Spool) BacklogFiles() int { return s.Disp.BacklogFiles() }
-
 // BacklogStats returns one consistent backlog snapshot.
 func (s *Spool) BacklogStats() metrics.BacklogStats { return s.Disp.Snapshot() }
 
-// oldestAge is how long the oldest indexed file has been waiting.
-func (s *Spool) oldestAge() time.Duration {
-	if oldest, ok := s.Disp.Oldest(); ok {
-		return max(time.Since(oldest), 0)
+// Register records a closed WAL file, whose first message was written at since,
+// in the backlog before its handoff is queued. It performs no filesystem
+// operation.
+func (s *Spool) Register(path string, size int64, since time.Time) bool {
+	return s.Disp.RegisterPending(path, size, since)
+}
+
+// Ready moves a registered file to processing/ and queues it for the workers.
+// While that cannot be completed the file stays registered, so its bytes count
+// as backlog, and the move is retried in the background.
+func (s *Spool) Ready(path string, size int64) {
+	if state, ok := s.Disp.State(path); !ok || state != statePending {
+		return // handed over already
 	}
-	return 0
-}
-
-// RefreshFailed forces a failed/ scan. It is used by recovery and tests; the
-// periodic monitor calls the same code.
-func (s *Spool) RefreshFailed() error { return s.failed.scan() }
-
-// Ready hands a closed WAL file over to the workers. The file is registered as
-// pending before any filesystem operation, so its bytes count even if the move
-// cannot complete yet.
-func (s *Spool) Ready(path string) {
-	var size int64
-	if info, err := os.Stat(path); err == nil {
-		size = info.Size()
-	} else {
-		// The writer may have completed the rename already; find the size in
-		// processing/ so a retry can still finish the transition.
-		if info, derr := os.Stat(filepath.Join(s.Dirs.Processing, filepath.Base(path))); derr == nil {
-			size = info.Size()
-		}
-	}
-	s.ReadySized(path, size)
-}
-
-// Register records a closed WAL file in the backlog before its handoff is
-// queued. It performs no filesystem operation.
-func (s *Spool) Register(path string, size int64) bool {
-	return s.Disp.RegisterPending(path, size, time.Time{})
-}
-
-// ReadySized is Ready with the size the writer already knows.
-func (s *Spool) ReadySized(path string, size int64) {
 	name := filepath.Base(path)
-	_, knownBefore := s.Disp.State(path)
-	if size <= 0 {
-		if info, err := os.Stat(path); err == nil {
-			size = info.Size()
-		} else if info, err := os.Stat(filepath.Join(s.Dirs.Processing, name)); err == nil {
-			size = info.Size()
-		}
-	}
-	var mod time.Time
-	if _, known := walfile.TimeOf(name); !known {
-		if info, err := os.Stat(path); err == nil {
-			mod = info.ModTime()
-		} else if info, err := os.Stat(filepath.Join(s.Dirs.Processing, name)); err == nil {
-			mod = info.ModTime()
-		}
-	}
-	if !knownBefore {
-		src, _, serr := statOutcome(path)
-		dst, _, derr := statOutcome(filepath.Join(s.Dirs.Processing, name))
-		if serr != nil || derr != nil {
-			s.log.Error("cannot inspect rotated file", "file", name, "src_err", serr, "dst_err", derr)
-		} else if !src && !dst {
-			// A direct Ready for a file that never existed is not backlog.
-			// If the writer had registered it, knownBefore would be true and
-			// the disappearance is kept visible and retried instead.
-			s.log.Error("rotated file is gone from both directories", "file", name)
-			return
-		}
-	}
-	if !s.Disp.RegisterPending(path, size, mod) {
-		state, ok := s.Disp.State(path)
-		if !ok {
-			return
-		}
-		if state != statePending {
-			// Already queued or in flight: a repeated Ready is harmless.
-			return
-		}
-	}
 	item := &handoffItem{name: name, src: path, dst: filepath.Join(s.Dirs.Processing, name), size: size}
 	if err := s.advanceHandoff(item); err == nil {
 		s.log.Info("file ready to process", "file", item.name, "bytes", item.size)
@@ -268,19 +190,19 @@ func (s *Spool) enqueueHandoff(item *handoffItem) {
 	}
 }
 
-// retryHandoff completes registered transitions oldest first, with backoff.
+// retryHandoff completes registered transitions, oldest first, with backoff. A
+// round tries all of them: one that needs an operator (two files with the same
+// name, say) must not hold back the ones behind it.
 func (s *Spool) retryHandoff() {
 	defer close(s.done)
 	delay := s.retryMin
 	for {
 		s.handoffMu.Lock()
-		var head *handoffItem
-		if len(s.handoff) > 0 {
-			head = s.handoff[0]
-		}
+		items := slices.Clone(s.handoff)
 		s.handoffMu.Unlock()
 
-		if head == nil {
+		if len(items) == 0 {
+			delay = s.retryMin
 			select {
 			case <-s.stop:
 				return
@@ -288,15 +210,31 @@ func (s *Spool) retryHandoff() {
 			}
 			continue
 		}
-		err := s.advanceHandoff(head)
-		if err == nil {
-			s.log.Info("file ready to process", "file", head.name, "bytes", head.size)
-			s.removeHandoff(head.name)
+		var stuck []string
+		var cause error // of the oldest one
+		for _, item := range items {
+			select {
+			case <-s.stop:
+				return
+			default:
+			}
+			if err := s.advanceHandoff(item); err != nil {
+				if stuck = append(stuck, item.name); len(stuck) == 1 {
+					cause = err
+				}
+				continue
+			}
+			s.log.Info("file ready to process", "file", item.name, "bytes", item.size)
+			s.removeHandoff(item.name)
+		}
+		if len(stuck) == 0 {
 			delay = s.retryMin
 			continue
 		}
 		delay = backoff.Next(delay, s.retryMax)
-		s.log.Error("cannot complete handoff; keeping the file registered", "file", head.name, "err", err, "retry_in", delay)
+		// One line for the round: a full disk can hold back thousands of files.
+		s.log.Error("cannot complete handoff; keeping the file registered",
+			"file", stuck[0], "err", cause, "files_waiting", len(stuck), "retry_in", delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-s.stop:
@@ -368,9 +306,6 @@ func (s *Spool) advanceHandoff(item *handoffItem) error {
 	}
 	return nil
 }
-
-// stranding is now represented by the dispatcher's pending state: the file
-// remains registered, counted and visible until its transition completes.
 
 // Quarantine moves a file (and its checkpoint) to failed/. It first publishes a
 // durable marker and resumes from whichever names exist on a retry.
@@ -516,6 +451,12 @@ func (s *Spool) resumeQuarantine(name, marker string) error {
 	}
 	if err := s.syncDirs(s.Dirs.Failed, s.Dirs.Processing); err != nil {
 		return err
+	}
+	// Dead letters that were never confirmed are still in the file that has just
+	// been moved. Settle their journal here: left behind, it would refuse the
+	// next start as soon as an operator takes that file away.
+	if err := deadletter.Resolve(dstList+BadExt, true); err != nil {
+		return fmt.Errorf("settle the dead-letter journal of %s: %w", name, err)
 	}
 	s.quarantineRetire.Store(name, struct{}{})
 	return s.retireQuarantine(name, marker)
@@ -663,6 +604,12 @@ func (s *Spool) sweepBadJournals() error {
 				listExists = true
 			}
 		}
+		// The file was created durably, so only somebody can have taken it away.
+		if j, err := deadletter.Read(bad); err == nil && j.Offset > 0 {
+			if ok, _, err := statOutcome(bad); err == nil && !ok {
+				s.log.Warn("a dead-letter file was taken away before its last records were confirmed; those lines will be processed again", "file", filepath.Base(bad))
+			}
+		}
 		if err := deadletter.Resolve(bad, listExists); err != nil {
 			return fmt.Errorf("resolve dead-letter journal %s: %w", e.Name(), err)
 		}
@@ -682,6 +629,9 @@ func (s *Spool) sweepProcessing() error {
 			continue
 		}
 		info, err := e.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed by this same sweep, together with its marker
+		}
 		if err != nil {
 			return err
 		}
@@ -837,6 +787,12 @@ func (s *Spool) adoptIngestions() error {
 		} else if ok {
 			return fmt.Errorf("both %s and %s exist; refusing to replace either", src, dst)
 		}
+		// What a killed process wrote last may still be in memory only. None of it
+		// was acknowledged, but it is about to be delivered: a power cut would then
+		// leave a checkpoint that is ahead of its file.
+		if err := s.syncFile(src); err != nil {
+			s.log.Warn("cannot flush an ingestion file left by the previous process", "file", e.Name(), "err", err)
+		}
 		if err := s.rename(src, dst); err != nil {
 			return fmt.Errorf("adopt %s: %w", e.Name(), err)
 		}
@@ -853,8 +809,8 @@ func (s *Spool) enqueueProcessing() error {
 		name  string
 		path  string
 		size  int64
-		date  time.Time
-		known bool
+		date  time.Time // when it was opened: the order of the messages
+		since time.Time // when it got them
 	}
 	var files []candidate
 	for _, e := range entries {
@@ -907,24 +863,26 @@ func (s *Spool) enqueueProcessing() error {
 			// A checkpoint may claim progress beyond EOF. Let the processor
 			// read it and preserve the file if the two are inconsistent.
 		}
-		date, known := walfile.TimeOf(e.Name())
-		if !known {
+		date, ok := walfile.TimeOf(e.Name())
+		if !ok {
 			date = info.ModTime()
-			known = !date.IsZero()
 		}
-		files = append(files, candidate{name: e.Name(), path: path, size: info.Size(), date: date, known: known})
+		// The last write is at most one ROTATION_INTERVAL later than the first
+		// message. The file itself may have been open, and empty, for hours.
+		since := info.ModTime()
+		if since.Before(date) {
+			since = date
+		}
+		files = append(files, candidate{name: e.Name(), path: path, size: info.Size(), date: date, since: since})
 	}
 	sort.Slice(files, func(i, j int) bool {
-		if files[i].known != files[j].known {
-			return files[i].known
-		}
-		if files[i].known && !files[i].date.Equal(files[j].date) {
+		if !files[i].date.Equal(files[j].date) {
 			return files[i].date.Before(files[j].date)
 		}
 		return files[i].name < files[j].name
 	})
 	for _, f := range files {
-		if s.Disp.AddWithDate(f.path, f.size, f.date) {
+		if s.Disp.Add(f.path, f.size, f.since) {
 			s.log.Info("recovered file", "file", f.name, "bytes", f.size)
 		}
 	}

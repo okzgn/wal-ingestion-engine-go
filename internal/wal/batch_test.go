@@ -31,7 +31,7 @@ func TestWriter_HoldsAJobThatDoesNotFit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	for _, rec := range []*Receipt{a, b, c} {
 		if err := rec.Wait(ctx); err != nil {

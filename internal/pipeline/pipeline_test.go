@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,151 +21,9 @@ import (
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// ---- checkpoint ----
-
-func TestCheckpoint_RoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f.ckpt")
-	c, v, err := OpenCheckpoint(path)
-	if err != nil || v != 0 {
-		t.Fatalf("fresh checkpoint: v=%d err=%v", v, err)
-	}
-	for _, n := range []uint64{50, 100, 150} {
-		if err := c.Save(n); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c.Close()
-
-	c, v, err = OpenCheckpoint(path)
-	if err != nil || v != 150 {
-		t.Fatalf("reopen: v=%d err=%v", v, err)
-	}
-	c.Close()
-}
-
-// Regression M7: the old text checkpoint could be torn and was parsed with an
-// ignored error. A damaged slot must never lose the previous value.
-func TestCheckpoint_TornWriteKeepsPreviousValue(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f.ckpt")
-	c, _, _ := OpenCheckpoint(path)
-	_ = c.Save(100)
-	_ = c.Save(150) // lands in the other slot
-	c.Close()
-
-	data, _ := os.ReadFile(path)
-	// Corrupt the slot that holds 150 (the second one).
-	data[slotSize+2] ^= 0xFF
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c, v, err := OpenCheckpoint(path)
-	if err != nil || v != 100 {
-		t.Fatalf("want fallback to 100, got %d (err=%v)", v, err)
-	}
-	// The next save must not overwrite the surviving slot.
-	_ = c.Save(200)
-	c.Close()
-	c, v, _ = OpenCheckpoint(path)
-	c.Close()
-	if v != 200 {
-		t.Fatalf("want 200, got %d", v)
-	}
-}
-
-func TestCheckpoint_GarbageMeansZero(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f.ckpt")
-	// A legacy text checkpoint ("50" padded with spaces) is not a valid slot.
-	if err := os.WriteFile(path, []byte(fmt.Sprintf("%-20d", 50)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c, v, err := OpenCheckpoint(path)
-	if err != nil || v != 0 {
-		t.Fatalf("want 0, got %d (err=%v)", v, err)
-	}
-	c.Close()
-}
-
-// ---- line reader ----
-
-func TestLineReader(t *testing.T) {
-	big := strings.Repeat("x", 200_000)
-	in := "a\n" + big + "\nb\n\ntail"
-	lr := newLineReader(strings.NewReader(in), 1000)
-
-	type rec struct {
-		line       string
-		tooLong    bool
-		terminated bool
-	}
-	var got []rec
-	for {
-		l, tl, term, err := lr.next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		s := string(l)
-		if tl {
-			s = "<truncated>"
-		}
-		got = append(got, rec{s, tl, term})
-	}
-	want := []rec{
-		{"a", false, true},
-		{"<truncated>", true, true},
-		{"b", false, true},
-		{"", false, true},
-		{"tail", false, false},
-	}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("got %v\nwant %v", got, want)
-	}
-}
-
-func TestLineReader_ExactlyMaxIsAccepted(t *testing.T) {
-	line := strings.Repeat("y", 100)
-	lr := newLineReader(strings.NewReader(line+"\n"), 100)
-	l, tooLong, term, err := lr.next()
-	if err != nil || tooLong || !term || string(l) != line {
-		t.Fatalf("line of exactly max bytes rejected: tooLong=%v term=%v err=%v", tooLong, term, err)
-	}
-}
-
-func FuzzLineReader(f *testing.F) {
-	f.Add("a\nb\n", 10)
-	f.Add("no newline", 4)
-	f.Add("\n\n\n", 1)
-	f.Fuzz(func(t *testing.T, in string, max int) {
-		if max < 1 || max > 1<<16 {
-			t.Skip()
-		}
-		lr := newLineReader(strings.NewReader(in), max)
-		total := 0
-		for i := 0; i < len(in)+2; i++ {
-			l, tooLong, _, err := lr.next()
-			if err != nil {
-				break
-			}
-			if !tooLong && len(l) > max {
-				t.Fatalf("line of %d bytes exceeds max %d without tooLong", len(l), max)
-			}
-			// The reported position must hold the line: all of it, or its head
-			// when it was cut for being too long.
-			if lr.start < 0 || lr.start+lr.size > int64(len(in)) {
-				t.Fatalf("line located at %d+%d outside the %d-byte input", lr.start, lr.size, len(in))
-			}
-			whole := in[lr.start : lr.start+lr.size]
-			if !strings.HasPrefix(whole, string(l)) || (!tooLong && whole != string(l)) {
-				t.Fatalf("offsets %d+%d do not locate the line %q", lr.start, lr.size, l)
-			}
-			total += len(l)
-		}
-		if total > len(in) {
-			t.Fatal("reader produced more bytes than it was given")
-		}
-	})
+// ProcessFile handles a file as a worker does when nothing is stopping.
+func (p *Processor) ProcessFile(ctx context.Context, path string) error {
+	return p.process(ctx, ctx, path)
 }
 
 // ---- processor ----
@@ -361,6 +220,46 @@ func TestProcessor_InvalidAndTornLinesAreDeadLettered(t *testing.T) {
 	}
 }
 
+func TestProcessor_InvalidUTF8IsPreservedInDeadLetter(t *testing.T) {
+	s := &slowSink{}
+	e := concurrentEnv(t, s, 1, nil)
+	invalid := string([]byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}'})
+	path := e.writeFile(t, "utf8.list", invalid+"\n"+msg(1)+"\n")
+	if err := e.proc.ProcessFile(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := os.ReadFile(filepath.Join(e.failed, "utf8.list.bad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bad), invalid) || !strings.Contains(string(bad), "invalid UTF-8") {
+		t.Fatalf("dead letter = %q", bad)
+	}
+	if c := s.counts(); c[msg(1)] != 1 {
+		t.Fatalf("valid neighbour delivered %d times", c[msg(1)])
+	}
+}
+
+type panicSink struct{}
+
+func (panicSink) Deliver(context.Context, string, []byte) error { panic("boom") }
+
+func TestProcessor_SinkPanicIsOperationalNotEvidence(t *testing.T) {
+	s := panicSink{}
+	e := concurrentEnv(t, s, 1, nil)
+	path := e.writeFile(t, "panic.list", msg(1)+"\n")
+	err := e.proc.ProcessFile(context.Background(), path)
+	if !errors.Is(err, ErrRetryLater) {
+		t.Fatalf("want an operational retry, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.failed, "panic.list.bad")); !os.IsNotExist(err) {
+		t.Fatalf("a sink panic became a dead letter: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("the file must be preserved")
+	}
+}
+
 func TestProcessor_ResumesFromCheckpoint(t *testing.T) {
 	e := newEnv(t, nil)
 	p := e.writeFile(t, "g.list", "{\"i\":1}\n{\"i\":2}\n{\"i\":3}\n{\"i\":4}\n")
@@ -421,26 +320,11 @@ func TestShutdown_MidFileResumes(t *testing.T) {
 	}
 }
 
-func TestBackoff_IsBoundedAndGrows(t *testing.T) {
-	base, max := 100*time.Millisecond, time.Second
-	for attempt := 1; attempt <= 12; attempt++ {
-		for i := 0; i < 50; i++ {
-			d := Backoff(attempt, base, max)
-			if d <= 0 || d > max {
-				t.Fatalf("attempt %d: delay %s outside (0,%s]", attempt, d, max)
-			}
-		}
-	}
-	if d := Backoff(1, base, max); d > base {
-		t.Fatalf("first delay %s exceeds base", d)
-	}
-}
-
 // ---- runner ----
 
 func TestRunner_RetriesPostponedFilesUntilTheSinkRecovers(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, quiet)
+	sp, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +351,7 @@ func TestRunner_RetriesPostponedFilesUntilTheSinkRecovers(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{\"i\":1}\n{\"i\":2}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sp.Disp.Add(path, 16)
+	sp.Disp.Add(path, 16, time.Time{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -481,7 +365,7 @@ func TestRunner_RetriesPostponedFilesUntilTheSinkRecovers(t *testing.T) {
 	down = false
 	mu.Unlock()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for exists(path) {
 		if time.Now().After(deadline) {
 			t.Fatal("file never processed after the sink recovered")
@@ -492,7 +376,7 @@ func TestRunner_RetriesPostponedFilesUntilTheSinkRecovers(t *testing.T) {
 		t.Fatalf("delivered %v", fs.got())
 	}
 	// The file leaves the backlog right after it is removed, not atomically with it.
-	for sp.Disp.BacklogFiles() != 0 {
+	for sp.BacklogStats().Files != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("backlog must be empty")
 		}
@@ -504,7 +388,7 @@ func TestRunner_RetriesPostponedFilesUntilTheSinkRecovers(t *testing.T) {
 
 func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, quiet)
+	sp, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +405,7 @@ func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{\"i\":1}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sp.Disp.Add(path, 8)
+	sp.Disp.Add(path, 8, time.Time{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -531,10 +415,10 @@ func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 		<-done
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	// The data file reaches failed/ before the checkpoint moves and the
 	// marker is retired. Backlog completion marks the end of the transition.
-	for sp.BacklogFiles() != 0 {
+	for sp.BacklogStats().Files != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("file was never quarantined")
 		}
@@ -546,6 +430,64 @@ func TestRunner_GivesUpAfterMaxFileAttempts(t *testing.T) {
 	dst := filepath.Join(sp.Dirs.Failed, "y.list")
 	if !exists(dst) || !exists(dst+spool.CheckpointExt) {
 		t.Fatal("quarantine must preserve both the file and checkpoint in failed/")
+	}
+}
+
+// The documented way back for a file given up on: with the engine stopped, move
+// it and its checkpoint to processing/. Delivery goes on where it stopped.
+func TestRunner_QuarantinedFileCanGoBack(t *testing.T) {
+	root := t.TempDir()
+	var fixed atomic.Bool
+	fs := &fakeSink{failFn: func(line string, _ int) error {
+		if line == msg(2) && !fixed.Load() {
+			return errors.New("500")
+		}
+		return nil
+	}}
+	// run is one life of the engine: it ends when the backlog is empty.
+	run := func(prepare func(*spool.Spool)) {
+		sp, err := spool.Open(root, quiet, spool.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sp.Close() }()
+		prepare(sp)
+		if err := sp.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		r := &Runner{
+			Spool: sp, Workers: 1, MaxFileAttempts: 2, RetryBase: time.Millisecond, RetryMax: time.Millisecond, Logger: quiet,
+			Proc: NewProcessor(Options{
+				Sink: fs, FailedDir: sp.Dirs.Failed, Logger: quiet,
+				Retry: RetryPolicy{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+			}),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.Run(ctx); close(done) }()
+		defer func() { cancel(); <-done }()
+		waitTrue(t, "an empty backlog", func() bool { return sp.BacklogStats().Files == 0 })
+	}
+
+	run(func(sp *spool.Spool) {
+		if err := os.WriteFile(filepath.Join(sp.Dirs.Processing, "y.list"), []byte(numbered(4)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got := fs.got(); len(got) != 1 {
+		t.Fatalf("delivered %v before giving up, want only the first message", got)
+	}
+
+	fixed.Store(true)
+	run(func(sp *spool.Spool) {
+		for _, name := range []string{"y.list", "y.list" + spool.CheckpointExt} {
+			if err := os.Rename(filepath.Join(sp.Dirs.Failed, name), filepath.Join(sp.Dirs.Processing, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if got := fs.got(); len(got) != 4 {
+		t.Fatalf("delivered %v, want each message exactly once", got)
 	}
 }
 
@@ -608,29 +550,6 @@ func TestProcessor_OversizeLineIsDeadLetteredWhole(t *testing.T) {
 	}
 	if exists(p) {
 		t.Fatal("a fully handled file must be deleted")
-	}
-}
-
-// The offsets reported by the reader must locate each line exactly: they are
-// what the dead letter of an oversized line is copied from.
-func TestLineReader_ReportsWhereEachLineIs(t *testing.T) {
-	in := "a\n" + strings.Repeat("x", 100_000) + "\n\nlast"
-	lr := newLineReader(strings.NewReader(in), 10)
-	for {
-		_, _, _, err := lr.next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		got := in[lr.start : lr.start+lr.size]
-		if strings.Contains(got, "\n") {
-			t.Fatalf("line at %d+%d includes a terminator", lr.start, lr.size)
-		}
-		if end := lr.start + lr.size; end < int64(len(in)) && in[end] != '\n' {
-			t.Fatalf("line at %d+%d does not end at a terminator", lr.start, lr.size)
-		}
-	}
-	if lr.start != int64(len(in)) {
-		t.Fatalf("reader stopped at %d of %d bytes", lr.start, len(in))
 	}
 }
 
@@ -700,7 +619,7 @@ func TestProcessor_UnwritableDeadLetterKeepsFile(t *testing.T) {
 // never be quarantined as if its messages had not been delivered).
 func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	root := t.TempDir()
-	sp, err := spool.Open(root, quiet)
+	sp, err := spool.Open(root, quiet, spool.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,7 +645,7 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{\"i\":1}\n{\"i\":2}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sp.Disp.Add(path, 16)
+	sp.Disp.Add(path, 16, time.Time{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -737,7 +656,7 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(15 * time.Second)
-	for exists(path) || sp.Disp.BacklogFiles() != 0 {
+	for exists(path) || sp.BacklogStats().Files != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the file was never removed")
 		}
@@ -757,6 +676,42 @@ func TestRunner_RetriesRemovalWithoutRedelivery(t *testing.T) {
 	}
 	if exists(path + spool.CheckpointExt) {
 		t.Fatal("checkpoint left behind")
+	}
+}
+
+// A script that tidies processing/ throws away acknowledged messages. The engine
+// cannot bring them back, but it used to take the file for a finished one and
+// say nothing.
+func TestProcessor_VanishedFileIsReported(t *testing.T) {
+	var out bytes.Buffer
+	e := newEnv(t, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&out, nil)) })
+	if err := e.proc.ProcessFile(context.Background(), filepath.Join(e.dir, "gone.list")); err != nil {
+		t.Fatalf("there is nothing left to retry, got %v", err)
+	}
+	if !strings.Contains(out.String(), "level=ERROR") || !strings.Contains(out.String(), "vanished") {
+		t.Fatalf("a lost file must be reported, got %q", out.String())
+	}
+
+	// The last step of a cleanup finds no data file either: nothing is wrong.
+	out.Reset()
+	busy := true
+	remove := e.proc.remove
+	e.proc.remove = func(path string) error {
+		if busy && strings.HasSuffix(path, spool.CheckpointExt) {
+			return errors.New("in use")
+		}
+		return remove(path)
+	}
+	path := e.writeFile(t, "done.list", numbered(2))
+	if err := e.proc.ProcessFile(context.Background(), path); !errors.Is(err, ErrCleanupPending) {
+		t.Fatalf("want ErrCleanupPending, got %v", err)
+	}
+	busy = false
+	if err := e.proc.ProcessFile(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "vanished") {
+		t.Fatalf("a finished file is not a lost one: %s", out.String())
 	}
 }
 

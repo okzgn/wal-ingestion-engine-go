@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -42,14 +43,11 @@ func TestWindowsLongPathCreateAndRename(t *testing.T) {
 	}
 }
 
-func TestWindowsRenameRetainsSourceWhenHandleDeniesDelete(t *testing.T) {
-	dir := t.TempDir()
-	src := filepath.Join(dir, "source.list")
-	dst := filepath.Join(dir, "destination.list")
-	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	name, err := windows.UTF16PtrFromString(src)
+// openDenyingDelete opens path like the programs that do not let others rename or
+// remove what they are reading: antivirus, indexers, backups.
+func openDenyingDelete(t *testing.T, path string) windows.Handle {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +56,48 @@ func TestWindowsRenameRetainsSourceWhenHandleDeniesDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return handle
+}
+
+// Removing a journal or a checkpoint gave up at once where the other operations
+// wait for a program that holds the file for an instant, and the whole file was
+// postponed because of it.
+func TestWindowsRemoveDurableWaitsForAShortHold(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.bad.txn")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle := openDenyingDelete(t, path)
+	closed := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() { closed <- windows.CloseHandle(handle) })
+	if err := RemoveDurable(path); err != nil {
+		t.Fatalf("a file held for 50 ms was not removed: %v", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the file is still there: %v", err)
+	}
+
+	// What is not there any more needs no waiting.
+	start := time.Now()
+	if err := RemoveDurable(path); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 150*time.Millisecond {
+		t.Fatalf("removing a missing file took %s", took)
+	}
+}
+
+func TestWindowsRenameRetainsSourceWhenHandleDeniesDelete(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.list")
+	dst := filepath.Join(dir, "destination.list")
+	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle := openDenyingDelete(t, src)
 	renameErr := RenameNoReplaceWithRetry(src, dst, 1)
 	if err := windows.CloseHandle(handle); err != nil {
 		t.Fatal(err)

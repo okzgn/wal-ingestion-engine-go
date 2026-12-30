@@ -1,6 +1,6 @@
 // Command loadgen sends JSON webhooks to an ingestion endpoint and reports
-// throughput and latency percentiles. It is used for before/after benchmarks
-// and for end-to-end crash tests.
+// throughput and latency percentiles. The figures in docs/benchmarks.md come
+// from it.
 package main
 
 import (
@@ -41,7 +41,7 @@ func startSink(addr string, delay time.Duration) *testSink {
 	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			time.Sleep(s.delay)
 			s.mu.Lock()
@@ -72,9 +72,8 @@ func (s *testSink) report(acked int, start time.Time, wait time.Duration) {
 	}
 	elapsed := time.Since(start)
 	total, distinct := s.counts()
-	fmt.Println("backend: latency="+s.delay.String(), "delivered", distinct, "of", acked, "acknowledged in", elapsed.Round(time.Millisecond))
-	fmt.Printf("drain=%.0f msg/s duplicates=%d", float64(distinct)/elapsed.Seconds(), total-distinct)
-	fmt.Println()
+	fmt.Printf("backend: latency=%s delivered %d of %d acknowledged in %s\n", s.delay, distinct, acked, elapsed.Round(time.Millisecond))
+	fmt.Printf("drain=%.0f msg/s duplicates=%d\n", float64(distinct)/elapsed.Seconds(), total-distinct)
 }
 
 // sign adds the signature headers of the given scheme, as the engine's

@@ -10,27 +10,27 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/metrics"
 	"github.com/okzgn/wal-ingestion-engine-go/v3/internal/wal"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 type fakeAppender struct {
-	mu         sync.Mutex
-	payloads   []string
-	err        error
-	delay      time.Duration
-	admitDelay time.Duration
+	mu       sync.Mutex
+	payloads []string
+	err      error
+	delay    time.Duration
 }
 
 type fakeReceipt struct {
@@ -49,30 +49,15 @@ func (r *fakeReceipt) Wait(ctx context.Context) error {
 	return r.err
 }
 
-func (f *fakeAppender) Submit(ctx context.Context, p []byte) (Receipt, error) {
-	f.mu.Lock()
-	admitDelay := f.admitDelay
-	f.mu.Unlock()
-	if admitDelay > 0 {
-		select {
-		case <-time.After(admitDelay):
-		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: %v", wal.ErrAckNotQueued, ctx.Err())
-		}
-	}
+func (f *fakeAppender) Submit(_ context.Context, p []byte) (Receipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.payloads = append(f.payloads, string(p))
 	return &fakeReceipt{err: f.err, delay: f.delay}, nil
 }
 
-func (f *fakeAppender) Append(ctx context.Context, p []byte) error {
-	r, err := f.Submit(ctx, p)
-	if err != nil {
-		return err
-	}
-	return r.Wait(ctx)
-}
+func (f *fakeAppender) Healthy() bool { return true }
+func (f *fakeAppender) DiskLow() bool { return false }
 
 func (f *fakeAppender) got() []string {
 	f.mu.Lock()
@@ -80,9 +65,16 @@ func (f *fakeAppender) got() []string {
 	return append([]string(nil), f.payloads...)
 }
 
-type fakeBacklog int64
+// fakeSpool is a Backlog of the given sizes.
+type fakeSpool struct {
+	backlog, failed int64
+	unmeasured      bool // the size of failed/ is not known
+}
 
-func (b fakeBacklog) BacklogBytes() int64 { return int64(b) }
+func (f fakeSpool) BacklogBytes() int64 { return f.backlog }
+func (f fakeSpool) FailedStats() metrics.FailedStats {
+	return metrics.FailedStats{Bytes: f.failed, Known: !f.unmeasured}
+}
 
 func newServer(t *testing.T, w Appender, mutate func(*Config)) *Server {
 	t.Helper()
@@ -106,6 +98,17 @@ func mustServer(t *testing.T, cfg Config, w Appender, backlog Backlog) *Server {
 	return s
 }
 
+// request has no time limit: the one that Test sets by default is a second.
+func request(t *testing.T, s *Server, req *http.Request) *http.Response {
+	t.Helper()
+	resp, err := s.app.Test(req, fiber.TestConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
 func post(t *testing.T, s *Server, body string, hdr map[string]string) (int, string, http.Header) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, "/webhook", strings.NewReader(body))
@@ -114,18 +117,14 @@ func post(t *testing.T, s *Server, body string, hdr map[string]string) (int, str
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
-	resp, err := s.App().Test(req, testConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
+	resp := request(t, s, req)
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b), resp.Header
 }
 
 func TestServer_CloseOnShutdownIsEnabled(t *testing.T) {
 	s := newServer(t, &fakeAppender{}, nil)
-	if !s.App().Server().CloseOnShutdown {
+	if !s.app.Server().CloseOnShutdown {
 		t.Fatal("in-flight responses during shutdown must carry Connection: close")
 	}
 }
@@ -182,27 +181,35 @@ func TestHandler_InvalidBodyIs400(t *testing.T) {
 	}
 }
 
+func TestHandler_UTF8(t *testing.T) {
+	w := &fakeAppender{}
+	s := newServer(t, w, nil)
+	valid := `{"text":"café 東京 🚀"}`
+	if !utf8.ValidString(valid) {
+		t.Fatal("test setup")
+	}
+	if code, _, _ := post(t, s, valid, nil); code != 200 {
+		t.Fatalf("valid multibyte: %d", code)
+	}
+	invalid := string([]byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}'})
+	if code, _, _ := post(t, s, invalid, nil); code != 400 {
+		t.Fatalf("invalid UTF-8: %d, want 400", code)
+	}
+	got := w.got()
+	if len(got) != 1 || !strings.Contains(got[0], "café") {
+		t.Fatalf("stored %v", got)
+	}
+}
+
 // Regression C3: bodies above the limit used to be accepted with 200 and then
 // break the file they were stored in. This one goes through a real listener,
 // because app.Test cannot reproduce the server-side body limit response.
 func TestHandler_Oversize413(t *testing.T) {
 	w := &fakeAppender{}
 	s := newServer(t, w, func(c *Config) { c.MaxMessageSize = 1024 })
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.App().Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
-	defer s.Shutdown(time.Second)
-
 	big := `{"x":"` + strings.Repeat("a", 3000) + `"}`
-	resp, err := http.Post("http://"+ln.Addr().String()+"/webhook", "application/json", strings.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 413 {
-		t.Fatalf("status %d, want 413", resp.StatusCode)
+	if code, _ := do(t, serve(t, s), strings.NewReader(big)); code != 413 {
+		t.Fatalf("status %d, want 413", code)
 	}
 	if len(w.got()) != 0 {
 		t.Fatal("oversized body reached the WAL")
@@ -250,14 +257,14 @@ func TestHandler_AckTimeoutIs503(t *testing.T) {
 
 func TestHandler_BacklogFullIs503(t *testing.T) {
 	w := &fakeAppender{}
-	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(101))
+	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeSpool{backlog: 101})
 	if code, _, _ := post(t, s, `{"a":1}`, nil); code != 503 {
 		t.Fatalf("status %d, want 503", code)
 	}
 	if len(w.got()) != 0 {
 		t.Fatal("message accepted despite a full backlog")
 	}
-	s = mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeBacklog(100))
+	s = mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, w, fakeSpool{backlog: 100})
 	if code, _, _ := post(t, s, `{"a":1}`, nil); code != 200 {
 		t.Fatalf("status %d at the limit, want 200", code)
 	}
@@ -276,20 +283,12 @@ func TestHandler_OtherMethodsAndPaths(t *testing.T) {
 	s := newServer(t, &fakeAppender{}, nil)
 	req, _ := http.NewRequest(http.MethodGet, "/webhook", nil)
 	req.Host = "ingest.test"
-	resp, err := s.App().Test(req, testConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != 405 {
+	if resp := request(t, s, req); resp.StatusCode != 405 {
 		t.Fatalf("GET: %d, want 405", resp.StatusCode)
 	}
 	req, _ = http.NewRequest(http.MethodPost, "/nope", strings.NewReader("{}"))
 	req.Host = "ingest.test"
-	resp, err = s.App().Test(req, testConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != 404 {
+	if resp := request(t, s, req); resp.StatusCode != 404 {
 		t.Fatalf("unknown path: %d, want 404", resp.StatusCode)
 	}
 }
@@ -343,7 +342,7 @@ func TestHMAC_Handler(t *testing.T) {
 }
 
 func TestVerifier_Timestamp(t *testing.T) {
-	v := NewVerifier("k", true, time.Minute)
+	v := NewVerifier(SchemeGeneric, "k", true, time.Minute)
 	now := time.Unix(1_700_000_000, 0)
 	v.now = func() time.Time { return now }
 	body := []byte(`{"a":1}`)
@@ -370,7 +369,7 @@ func TestVerifier_Timestamp(t *testing.T) {
 }
 
 func TestVerifier_AcceptsBareHex(t *testing.T) {
-	v := NewVerifier("k", false, 0)
+	v := NewVerifier(SchemeGeneric, "k", false, 0)
 	body := []byte(`{}`)
 	bare := strings.TrimPrefix(sign("k", "", string(body)), "sha256=")
 	if err := v.Verify(bare, "", body); err != nil {
@@ -437,7 +436,7 @@ func TestHandler_ForwardedForIsIgnoredWithoutTrustedProxies(t *testing.T) {
 
 // Sender errors are reported as such even while the engine sheds load.
 func TestHandler_InvalidJSONIsRefusedEvenWithFullBacklog(t *testing.T) {
-	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, &fakeAppender{}, fakeBacklog(101))
+	s := mustServer(t, Config{MaxMessageSize: 1 << 20, MaxBacklogBytes: 100}, &fakeAppender{}, fakeSpool{backlog: 101})
 	if code, _, _ := post(t, s, `not json`, nil); code != 400 {
 		t.Fatalf("status %d, want 400", code)
 	}
@@ -445,11 +444,6 @@ func TestHandler_InvalidJSONIsRefusedEvenWithFullBacklog(t *testing.T) {
 		t.Fatalf("whitespace-only body: status %d, want 400", code)
 	}
 }
-
-type fakeSpool struct{ backlog, failed int64 }
-
-func (f fakeSpool) BacklogBytes() int64 { return f.backlog }
-func (f fakeSpool) FailedBytes() int64  { return f.failed }
 
 // failed/ is emptied by nobody but the operator: with MAX_FAILED_BYTES a
 // stream of rejected messages sheds load instead of filling the disk.
@@ -466,6 +460,9 @@ func TestHandler_FailedDirFullIs503(t *testing.T) {
 	}
 	if code, _, _ := post(t, mustServer(t, cfg, w, fakeSpool{failed: 100}), `{"a":1}`, nil); code != 200 {
 		t.Fatalf("at the limit: status %d, want 200", code)
+	}
+	if code, body, _ := post(t, mustServer(t, cfg, w, fakeSpool{unmeasured: true}), `{"a":1}`, nil); code != 503 || !strings.Contains(body, "failed_size_unknown") {
+		t.Fatalf("size not known: status %d (%s), want 503 failed_size_unknown", code, body)
 	}
 	cfg.MaxFailedBytes = 0
 	if code, _, _ := post(t, mustServer(t, cfg, w, fakeSpool{failed: 1 << 40}), `{"a":1}`, nil); code != 200 {

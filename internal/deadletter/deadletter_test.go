@@ -12,7 +12,7 @@ func TestJournal_TruncatesToLastDurableOffset(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("1\told\t{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	off, err := Begin(bad, true)
+	off, err := Begin(bad)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,14 +62,6 @@ func TestJournal_RejectsShortAndAmbiguousState(t *testing.T) {
 		t.Fatal("the ambiguous journal must be preserved")
 	}
 
-	missing := filepath.Join(dir, "c.list.bad")
-	if err := Write(missing, 5); err != nil {
-		t.Fatal(err)
-	}
-	if err := Resolve(missing, false); err == nil {
-		t.Fatal("missing .bad with a non-zero offset and no source must be rejected")
-	}
-
 	noSource := filepath.Join(dir, "without-source.list.bad")
 	const evidence = "1\treason\tpayload\n"
 	if err := os.WriteFile(noSource, []byte(evidence), 0o600); err != nil {
@@ -86,13 +78,50 @@ func TestJournal_RejectsShortAndAmbiguousState(t *testing.T) {
 	}
 }
 
+// A group that is undone must not leave an empty dead-letter file behind: it
+// looks like a rejected message, and there is none.
+func TestJournal_UndoingTheOnlyGroupRemovesTheFile(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "e.list.bad")
+	if _, err := Begin(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("1\treason\thalf a rec"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(bad, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{bad, bad + TxnExt} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s must be gone, stat err=%v", filepath.Base(path), err)
+		}
+	}
+}
+
+// Without the dead-letter file there is nothing to undo or to protect. Archiving
+// it while the engine is down must not keep the engine from starting.
+func TestJournal_ArchivedFileHasNothingToUndo(t *testing.T) {
+	for _, listExists := range []bool{true, false} {
+		bad := filepath.Join(t.TempDir(), "f.list.bad")
+		if err := Write(bad, 5); err != nil {
+			t.Fatal(err)
+		}
+		if err := Resolve(bad, listExists); err != nil {
+			t.Errorf("data file present %v: %v", listExists, err)
+		}
+		if _, err := os.Stat(bad + TxnExt); !os.IsNotExist(err) {
+			t.Errorf("data file present %v: the journal must be retired, stat err=%v", listExists, err)
+		}
+	}
+}
+
 func TestJournal_LegacyFragmentBlocksAppend(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "d.list.bad")
 	if err := os.WriteFile(bad, []byte("1\treason\tpayload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Begin(bad, true); err == nil {
+	if _, err := Begin(bad); err == nil {
 		t.Fatal("a legacy fragment without LF must block the append")
 	}
 	data, err := os.ReadFile(bad)

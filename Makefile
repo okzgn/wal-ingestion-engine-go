@@ -35,8 +35,10 @@ fmt-check:
 vet:
 	go vet ./...
 
+# Each system compiles files that the other never sees.
 lint:
-	golangci-lint run
+	GOOS=linux golangci-lint run
+	GOOS=windows golangci-lint run
 
 # Known vulnerabilities in the toolchain and the dependencies actually called.
 # The version is pinned (keep it in sync with .github/workflows/ci.yml) so the
@@ -44,7 +46,9 @@ lint:
 GOVULNCHECK_VERSION := v1.10.0
 
 vuln:
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+	GOBIN="$(CURDIR)/bin" go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+	GOOS=linux bin/govulncheck ./...
+	GOOS=windows bin/govulncheck ./...
 
 # What CI runs, except the race detector and the platform, systemd and Docker jobs.
 check: fmt-check vet lint vuln test
