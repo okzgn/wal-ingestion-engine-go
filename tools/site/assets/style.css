@@ -53,30 +53,32 @@ code { font-size: .875em; }
 .skip { position: absolute; border-radius: var(--radius); left: -999px; z-index: 20; padding: 10px 16px; background: var(--mark); color: var(--on-mark); }
 .skip:focus { left: 12px; top: 12px; }
 
-/* Header: the tools go first, on the left; the name closes the line. */
+/* Header: the name and the links on the left, the tools on the right. When there
+   is less room, the search is what gives way. */
 .top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--paper) 88%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
 .bar { max-width: var(--page); margin: 0 auto; padding: 0 var(--gap); }
-.top .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 60px; }
-.tools { display: flex; align-items: center; gap: 6px; margin-left: -9px; }
+.top .bar { display: flex; align-items: center; gap: 30px; height: 60px; }
+.tools { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-right: -12px; }
 .tool, .lang, .find { height: 38px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent; background: none; color: var(--ink); text-decoration: none; cursor: pointer; }
-.tool { width: 38px; }
+.tool { width: 38px; flex: none; }
 .tool svg, .find svg { width: 19px; height: 19px; flex: none; }
 .tool svg.solid { fill: currentColor; stroke: none; }
 .tool:hover, .lang:hover { background: var(--sunken); border-color: var(--line); }
 .tool svg.when-auto, .tool svg.when-light, .tool svg.when-dark { display: none; }
 [data-theme="auto"] .when-auto, [data-theme="light"] .when-light, [data-theme="dark"] .when-dark { display: block !important; }
 :root:not([data-theme]) .when-auto { display: block !important; }
-.find { width: 316px; justify-content: flex-start; gap: 9px; margin: 0 4px; padding: 0 8px 0 10px; background: var(--raised); border-color: var(--line); color: var(--soft); font-size: .9375rem; }
+.find { width: 316px; min-width: 0; justify-content: flex-start; gap: 9px; margin: 0 4px; padding: 0 8px 0 10px; background: var(--raised); border-color: var(--line); color: var(--soft); font-size: .9375rem; }
 .find:hover { border-color: var(--edge); color: var(--ink); }
 .find span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .find kbd { margin-left: auto; white-space: nowrap; }
 kbd { padding: 1px 6px; font-size: .75rem; line-height: 1.5; color: var(--soft); background: var(--sunken); border: 1px solid var(--line); }
-.lang { padding: 0 11px; font-size: .9375rem; }
+.lang { flex: none; padding: 0 11px; font-size: .9375rem; }
 .lang .short { display: none; }
-.where { display: flex; align-items: center; gap: 22px; font-size: .9375rem; }
-.where a { color: var(--ink); text-decoration: none; }
-.to-guides:hover { text-decoration: underline; text-decoration-color: var(--mark); text-decoration-thickness: 2px; text-underline-offset: 5px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; white-space: nowrap; }
+.brand, .links a { color: var(--ink); text-decoration: none; font-size: .9375rem; white-space: nowrap; }
+.links { display: flex; gap: 22px; }
+.links a { padding: 7px 0; }
+.links a:hover { text-decoration: underline; text-decoration-color: var(--mark); text-decoration-thickness: 2px; text-underline-offset: 5px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; }
 .mark { stroke: none; }
 .mark .last { fill: var(--mark); }
 
@@ -410,8 +412,9 @@ td:first-child { min-width: 9.5em; }
   .lang { padding: 0 9px; }
   .lang .long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .lang .short { display: inline; }
-  .tools { gap: 2px; }
-  .where { gap: 14px; }
+  .top .bar { gap: 18px; }
+  .links { gap: 16px; }
+  .tools { gap: 2px; margin-right: -10px; }
   .home { border-inline: 0; }
   .tape { grid-template-columns: repeat(8, minmax(0, 1fr)); }
   .tape i { height: 34px; }
@@ -435,6 +438,7 @@ td:first-child { min-width: 9.5em; }
 }
 /* On a phone, each row of a table is a block, with the name of its columns. */
 @media (max-width: 600px) {
+  .to-try { display: none; } /* no room for it next to the tools */
   .table { border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
   table, tbody, tr, td, .group th { display: block; }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

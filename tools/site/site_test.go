@@ -108,14 +108,14 @@ func TestLinksLeadSomewhere(t *testing.T) {
 	}
 }
 
-// The controls of the header go on the left and in this order.
+// The header goes in this order: name, links, theme, search, GitHub, language.
 func TestHeader(t *testing.T) {
 	for name, b := range built(t) {
 		if !strings.HasSuffix(name, ".html") {
 			continue
 		}
 		at := 0
-		for _, want := range []string{`<header`, `id="theme"`, `id="find"`, `href="` + repository + `"`, `class="lang"`, `class="brand"`} {
+		for _, want := range []string{`<header`, `class="brand"`, `class="links"`, `id="theme"`, `id="find"`, `href="` + repository + `"`, `class="lang"`, `</header>`} {
 			i := strings.Index(string(b)[at:], want)
 			if i < 0 {
 				t.Errorf("%s: the header does not have %s in its place", name, want)
